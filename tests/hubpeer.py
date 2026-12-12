@@ -13,7 +13,8 @@ machine).
 
 Scenarios:
   commands   the command battery (list - whole, page by page, CLOSE, malformed - / read /
-             hash / shell / unknown opcode), then the server closes the socket TWICE: the
+             hash / shell / screen - the displays, a full capture, an incremental one - /
+             unknown opcode), then the server closes the socket TWICE: the
              agent must re-dial exactly once (same session id) - the listing the first
              session left open must be gone - and, after the second close, end on its own
   exit        one Exit command: the agent must acknowledge and the process must end
@@ -24,6 +25,11 @@ Scenarios:
 
 Listings go out the way the panel sends them (its AgentWire.BuildListCommand): the path,
 then its block - OPEN [1][maxEntries u32], NEXT [2][cursor u64], CLOSE [3][cursor u64].
+Screenshots go out as its BuildGetScreenshot - [displayIndex u32][quality u32][full u32] -
+and are read as its ScreenService reads them: 17 bytes a display, then [x][y][jpegLen][JPEG]
+a section. On a session that shows no monitor both screen commands must be refused
+instead; a session that reports monitors (the operating system's own count) must be
+listed and captured.
 """
 import base64
 import hashlib
@@ -261,6 +267,156 @@ def parse_entries(body, o):
     return out
 
 
+def shot_cmd(index, quality, full):
+    """A GetScreenshot payload: [displayIndex u32][quality u32][full u32]."""
+    return struct.pack('<III', index, quality, 1 if full else 0)
+
+
+def parse_displays(body):
+    """The panel's ScreenService.ParseDisplays, transliterated over the reply body (the
+    status and the correlation id are stripped): [count u32], then 17 bytes a display."""
+    count = struct.unpack('<I', body[:4])[0]
+    if len(body) != 4 + 17 * count:
+        raise ValueError('%d bytes for %d display(s)' % (len(body), count))
+    out = []
+    for i in range(count):
+        rec = body[4 + 17 * i:4 + 17 * i + 17]
+        left, top, w, h = struct.unpack('<iiII', rec[:16])
+        out.append(dict(index=i, left=left, top=top, w=w, h=h, primary=rec[16] != 0))
+    return out
+
+
+def parse_shot(body):
+    """The panel's ScreenService.ParseScreenshot, transliterated over the reply body (the
+    status and the correlation id are stripped): [count u32], then count times
+    [x u32][y u32][jpegLen u32][JPEG] as [{x, y, jpeg}] - exactly its bytes, nothing trailing."""
+    if len(body) < 4:
+        raise ValueError('shorter than its count')
+    count = struct.unpack('<I', body[:4])[0]
+    out = []
+    o = 4
+    for _ in range(count):
+        x, y, n = struct.unpack('<III', body[o:o + 12])
+        o += 12
+        if o + n > len(body):
+            raise ValueError('a section runs past the reply')
+        out.append(dict(x=x, y=y, jpeg=body[o:o + n]))
+        o += n
+    if o != len(body):
+        raise ValueError('trailing bytes after the last section')
+    return out
+
+
+def jpeg_size(j):
+    """(width, height) out of a JPEG's SOF marker, None when it is no JPEG."""
+    if len(j) < 4 or j[:2] != b'\xff\xd8' or j[-2:] != b'\xff\xd9':
+        return None
+    o = 2
+    while o + 4 <= len(j):
+        if j[o] != 0xFF:
+            return None
+        m = j[o + 1]
+        if m == 0xD9:
+            return None
+        if m in (0x01, 0xD8) or 0xD0 <= m <= 0xD7:
+            o += 2
+            continue
+        seg = struct.unpack('>H', j[o + 2:o + 4])[0]
+        if 0xC0 <= m <= 0xCF and m not in (0xC4, 0xC8, 0xCC):
+            h, w = struct.unpack('>HH', j[o + 5:o + 9])
+            return (w, h)
+        o += 2 + seg
+    return None
+
+
+def monitor_count():
+    """How many displays this session shows (SM_CMONITORS), -1 when it cannot be asked."""
+    if os.name != 'nt':
+        return -1
+    try:
+        import ctypes
+        return ctypes.windll.user32.GetSystemMetrics(80)
+    except Exception:                                   # noqa: BLE001
+        return -1
+
+
+def screen_battery(hub):
+    """The screen commands, read the way the panel's ScreenService reads them."""
+    r = hub.call(8)
+    if r is None:
+        hub.check(False, 'GetDisplays: the agent went away')
+        return
+    monitors = monitor_count()
+    if r[0] != 0:
+        hub.check(r[0] == 1 and monitors <= 0,
+                  'GetDisplays: status 1 on a session without a display (the operating system counts %d monitor(s))' % monitors)
+        r = hub.call(9, shot_cmd(0, 75, True))
+        hub.check(r is not None and r[0] == 1, 'GetScreenshot on a session without a display: status 1')
+        return
+    hub.check(True, 'GetDisplays: status 0%s' % ('' if monitors > 0 else ' (the operating system counts no monitor: a virtual display)'))
+    try:
+        displays = parse_displays(r[1])
+    except ValueError as e:
+        hub.check(False, 'the display list does not read as 17 bytes a display (%s)' % e)
+        return
+    hub.check(len(displays) > 0, 'the display list names %d display(s): %s' % (
+        len(displays), ', '.join('%dx%d @%d,%d%s' % (d['w'], d['h'], d['left'], d['top'], '*' if d['primary'] else '') for d in displays)))
+    hub.check(len([d for d in displays if d['primary']]) == 1, 'exactly one of them is primary')
+    hub.check(all(d['w'] > 0 and d['h'] > 0 for d in displays), 'every display has a size')
+    # the two count different things on some guests (an adapter that is active without a
+    # monitor on the desktop): only a session that surely shows monitors must be listed
+    hub.log.append('     the operating system counts %d monitor(s)' % monitors)
+    hub.check(refused(hub.call(9, struct.pack('<II', 0, 75)), 66),
+              'a GetScreenshot two bytes short of its three words: status 1, cause 66')
+    hub.check(refused(hub.call(9, shot_cmd(10 ** 6, 75, True)), 66),
+              'a display index past the list: status 1, cause 66')
+    prim = [d for d in displays if d['primary']][0]
+
+    def shot(index, quality, full):
+        """One GetScreenshot → its sections, or None when the reply is no success."""
+        r = hub.call(9, shot_cmd(index, quality, full))
+        hub.reply_len = len(r[1]) if r is not None else 0
+        if r is None or r[0] != 0:
+            hub.check(False, 'GetScreenshot of display %d (quality %d, full %d): status 0' % (index, quality, full))
+            return None
+        try:
+            return parse_shot(r[1])
+        except ValueError as e:
+            hub.check(False, 'a screenshot reply does not parse (%s)' % e)
+            return None
+
+    t = time.time()
+    secs = shot(prim['index'], 75, True)
+    took = time.time() - t
+    full_len = None
+    if secs is not None:
+        hub.check(True, 'GetScreenshot of the primary display, full: status 0 - %.0f ms' % (took * 1000))
+        hub.check(len(secs) == 1, 'one section')
+        if secs:
+            size = jpeg_size(secs[0]['jpeg'])
+            hub.check(size == (prim['w'], prim['h']),
+                      'a JPEG as large as the display - %s, %d bytes' % ('%dx%d' % size if size else 'no whole JPEG', len(secs[0]['jpeg'])))
+            hub.check(secs[0]['x'] == 0 and secs[0]['y'] == 0, 'placed at 0,0')
+            full_len = len(secs[0]['jpeg'])
+        hub.check(0 < hub.reply_len < 4 * 1024 * 1024, 'the reply stays under the hub\'s 4 MiB frame limit (%d bytes)' % hub.reply_len)
+    secs = shot(prim['index'], 95, False)
+    if secs is not None:
+        hub.check(all(0 <= s['x'] < prim['w'] and 0 <= s['y'] < prim['h'] and jpeg_size(s['jpeg']) for s in secs),
+                  'an incremental request right after it: %d section(s), each a JPEG placed on the display (%s)'
+                  % (len(secs), 'nothing changed' if not secs else 'the screen moved meanwhile'))
+    secs = shot(prim['index'], 15, True)
+    if secs is not None and secs and full_len:
+        hub.check(len(secs[0]['jpeg']) < full_len, 'the quality is honored: quality 15 gives %d bytes, quality 75 gave %d'
+                  % (len(secs[0]['jpeg']), full_len))
+    for d in displays[1:]:
+        t = time.time()
+        secs = shot(d['index'], 50, True)
+        if secs is not None:
+            size = jpeg_size(secs[0]['jpeg']) if secs else None
+            hub.check(size == (d['w'], d['h']), 'display %d (%dx%d @%d,%d) captures as a JPEG of its size - %.0f ms'
+                      % (d['index'], d['w'], d['h'], d['left'], d['top'], (time.time() - t) * 1000))
+
+
 def refused(r, cause):
     """A [status 1][cause] answer."""
     return r is not None and r[0] == 1 and cause_of(r[1]) == cause
@@ -402,6 +558,8 @@ def battery(hub, workdir, res):
         hub.check(r is not None and r[0] == 0, 'CloseShell: status 0')
         r = hub.call(3, sid)
         hub.check(r is not None and r[0] == 1, 'ReadShell on the closed id: status 1')
+    # ── screen ──
+    screen_battery(hub)
     r = hub.call(0x63)
     hub.check(r is not None and r[0] == 2, 'an unknown opcode answers status 2')
 
@@ -461,7 +619,7 @@ def main():
             if 'sec-websocket-key' not in headers or headers.get('sec-websocket-version') != '13':
                 errors.append('the upgrade lacks Sec-WebSocket-Key / Version 13')
             need = {'x-api-version': '1', 'x-platform': 'Windows', 'x-client-id': '3',
-                    'x-client-features': '1b00000000000000'}
+                    'x-client-features': '1f00000000000000'}
             for k, v in need.items():
                 if headers.get(k) != v:
                     errors.append('header %s is %r, expected %r' % (k, headers.get(k), v))
@@ -556,6 +714,12 @@ def main():
                 hub = Hub(errors, conn, time.time())
                 r = hub.call(5, list_cmd(''))
                 hub.check(r is not None and r[0] == 0, 'the re-dialed session answers commands')
+                r = hub.call(8)
+                if r is not None and r[0] == 0:
+                    # the capture states outlive a dropped session: the display list and a
+                    # full capture work on the re-dialed one at once
+                    r = hub.call(9, shot_cmd(0, 75, True))
+                    hub.check(r is not None and r[0] == 0, 'the re-dialed session captures the screen')
                 if res.get('open_cursor'):
                     # the listing the dropped session left open died with it (the panel
                     # restarts a listing after a reconnect, it never resumes one)

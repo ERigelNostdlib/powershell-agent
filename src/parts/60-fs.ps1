@@ -5,8 +5,6 @@
     # A failure answers [status 1][cause u32] with PIA's platform-independent cause
     # codes - the agent classifies its own OS error, the panel never maps NTSTATUSes.
 
-    # hex without the sign-bit trap of a 0x80000000+ literal
-    function Hx([string]$h) { return [Convert]::ToUInt32($h, 16) }
     # A failed command's reply: status 1 and the cause - the OS error's class when it is
     # one of the known ones, else the $site code of the call that failed.
     function Fs-Fail([uint32]$site, [int]$st) {

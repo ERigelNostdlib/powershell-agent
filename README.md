@@ -24,6 +24,7 @@ bitnesses. Every construct is .NET 2.0-safe: no shift operators, no `::new()`, n
 | WebSocket | RFC 6455 client in script, `ws://` or `wss://`. |
 | Identity | The registry (`MachineGuid`), the SMBIOS system UUID, the PEB's environment and version fields — through ntdll. No WMI, no COM. |
 | File manager | `NtQueryDirectoryFile`, `NtReadFile`, a streamed SHA-256. Logical drives only; a directory too big for one reply is listed page by page. |
+| Screen | PIA's two commands on the bare Win32 surface: `EnumDisplayDevicesW` / `EnumDisplaySettingsW` name the displays, `BitBlt` copies one into a DIB section, the Windows Imaging Component — COM, called on its vtables — encodes the JPEG. The Win32 and COM entry points are bound like ntdll's; a module the process lacks is loaded with `LdrLoadDll`. |
 | Shell | A `cmd.exe` on named pipes, started with `NtCreateUserProcess` over a console that has no window; only its two pipe ends are inherited. |
 | Crypto | ChaCha20-Poly1305, SHA-256, HMAC, HKDF and secp256r1 in script (SHA-256 and the CSPRNG from mscorlib). |
 | Exit | `RtlExitUserProcess(0)` — the process ends inside the agent. |
@@ -45,8 +46,8 @@ The agent carries **no baked configuration**. Its single input is the process en
 | `W_URL` | The WebSocket listener — the panel's ws-tagged origin (`wss://<listener>/`, with the delivery's identity segment as the path when there is one). Empty or unset ⇒ the agent returns `'fail'`. |
 
 Everything else (identity, machine architecture, OS version) is derived on the target at runtime.
-`X-Client-Features` always ships `1b00000000000000` — Shell, FileSystem,
-ExploitInsecureDeserialization and UpgradeNative; Display is not supported. `X-Client-Id` is `3`
+`X-Client-Features` always ships `1f00000000000000` — Shell, FileSystem, Display,
+ExploitInsecureDeserialization and UpgradeNative. `X-Client-Id` is `3`
 (breed: PowerShell Agent).
 
 **Names are resolved over DoH.** A listener whose name the public resolvers cannot answer is
@@ -87,7 +88,7 @@ Spoken over one WebSocket connection (API 1):
   its dashed lowercase form; omitted when the machine has none), `X-Session-Id` (a fresh GUID per
   process, the same on every re-dial), `X-Device-Name`, `X-User-Id`, `X-Device-Arch`,
   `X-App-Arch`, `X-Platform: Windows`, `X-OS-Version`, `X-OS-Build`, `X-Client-Commit` (when the
-  build stamped one), `X-Client-Id: 3`, `X-Client-Features: 1b00000000000000`. Every value is
+  build stamped one), `X-Client-Id: 3`, `X-Client-Features: 1f00000000000000`. Every value is
   HTTP-safe: a byte outside the printable ASCII range becomes `?`. There is no Hello frame.
 - **Commands** arrive as binary messages: `[opcode][corrId u32le][payload]`.
 - **Replies** go back as binary messages: `[status u32le][corrId u32le][body]`; id `0` =
@@ -105,7 +106,8 @@ Spoken over one WebSocket connection (API 1):
 | `0x05` | ListDirectory | `[path UTF-16LE, NUL][block]`; an empty path lists the roots. The block is PIA's paging: OPEN `[1][maxEntries u32]`, NEXT `[2][cursor u64]`, CLOSE `[3][cursor u64]`. A directory that fits one page — the roots always do — answers `[status][count u32][format u32 = 3][entries]`, the compact listing the panel parses; a larger one arrives page by page, `[status][count][format 4][cursor u64][flags u32][entries]` (flags bit 0 = more follow), each page cut at the entry count asked for (never above 65536), 1 MiB of entries or 5 s of reading, and every NEXT hands the cursor back. At most four listings are open at once (the one read longest ago gives up its slot); CLOSE answers the bare status word, a listing closes with its last page, and the session's end closes them all — so one too big for a reply never has to fit one, and a slow directory never outruns the panel's reply budget. A failure answers `[status 1][cause u32]` with PIA's platform-independent codes (67 access denied · 68 path not found · 69 device gone · 59 path too long · 66 malformed command). |
 | `0x06` | ReadFile | `[count u64][offset u64][path]`. Reply `[status][bytesRead u64][data]`; at most 16 MiB a command. |
 | `0x07` | HashFile | `[count u64][offset u64][path]`. Reply `[status][SHA-256 32 bytes]` of `count` bytes from `offset` — the whole file when count is 0. |
-| `0x08` `0x09` | GetDisplays / GetScreenshot | Not supported: status 2. |
+| `0x08` | GetDisplays | The active displays, in the order `EnumDisplayDevicesW` numbers them (at most 16): `[status][count u32]`, then 17 bytes each — left i32, top i32, width u32, height u32, primary u8 (PIA's `ScreenDevice`). The list is what screenshots are indexed by; no active display answers status 1. The first screen command makes the process DPI-aware (per monitor where Windows has it, else system-wide): a PowerShell host is not, and an unaware process is shown a scaled display at 96 dots an inch. |
+| `0x09` | GetScreenshot | `[displayIndex u32][quality u32][full u32]` → `[status][count u32]`, then `count` sections `[x u32][y u32][jpegLen u32][JPEG]`. A full request answers one section covering the display; an incremental one answers the rectangles that changed since the reply before it, in 64-pixel tiles, and `count 0` on a screen that stands still. Every display holds two frames — one is the comparison base, the picture the panel has, and the capture lands in the other — and each section is encoded straight out of the new frame's memory. A reply past 3 MiB is encoded again at half the quality until it fits. A request short of its three words, or for a display not in the list, answers `[status 1][cause 66]`; a display that cannot be captured answers status 1. |
 | `0x0A` | Exit | Acknowledged with status 0, then the process ends. |
 | `0x0B` | UpgradeNetFramework | Re-arms the process in place with the C# HTTP-beacon agent. Payload (latin-1 text after the opcode): `!d=`/`!e=` control lines, `NAME=value` env-var lines, a blank line, then `stage1b64\nblobB64`. The agent pins `COMPLUS_Version` itself first (v2.0.50727 on Win7, else v4.0.30319 — the same OS rule the other agents use), applies the env lines, optionally deserializes the stage-1 blob, then deserializes the main gadget blob (plain drive, or script-driven delegate chain when `!d=1` + entry via `!e=`; the delegate's null argument is a one-element `object[]` — the marshaling of the JScript arm's `undefined`). Replies `0` = chain returned, `1` = failed. When the successor takes the thread for good, nothing after the chain runs and no reply is sent. |
 | `0x0C` | UpgradeNative | Re-arms the process in place with the PIC WebSocket agent. Payload: `[binLen u32le][PIC][NAME=value lines]` — the bytes ride the command. The agent sets the variables (`W_URL` among them), copies the image into RWX memory, writes the injector's parameter block to the TEB, **replies status 0 first**, then hands the thread to the image's entry (`int entry(ulong injectorVersion)`). While the injected agent lives the call never returns; if it returns, the staged image is released and this process goes on being the PowerShell agent. `1` = nothing was staged (no or short payload, an unusable image size, a variable that could not be set). |
@@ -162,18 +164,26 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-crypto.ps1      #
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-identity.ps1    # the identity, against the registry, WMI and the environment
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-fs.ps1          # list / read / hash, against the OS and the panel's own parser
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-shell.ps1       # the hidden-console shell, its windows, its teardown
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-screen.ps1      # the screen: the encoder's layout, the change detection, the real displays
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-net.ps1         # sockets, DoH, TLS 1.3, WebSocket (-NoNetwork keeps it offline)
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-agent.ps1       # the BUILT agent end to end, against tests/hubpeer.py
 ```
 
 `hubpeer.py` is a loopback stand-in for the panel's agent hub (stdlib Python): it checks the
 upgrade and the identity headers, drives the command battery — listings whole and page by
-page (OPEN, NEXT, CLOSE, a malformed request, a 3000-file directory), read, hash, shell —
-closes the socket twice (one re-dial — the listing the first session left open must be gone —
-then `'fail'`), sends Exit, refuses an upgrade, and sends one UpgradeNative whose image
-is two bytes that loop forever — the agent must answer status 0 and then nothing: the hand-off
-to the staged image is what the test proves, in both bitnesses. `test-fs.ps1` drives the same
-listing requests through the agent's own dispatch against directories it builds. With `W_URL` unset the release
+page (OPEN, NEXT, CLOSE, a malformed request, a 3000-file directory), read, hash, shell, and
+the screen (the displays, a full capture read the way the panel reads it, an incremental one,
+every display) — closes the socket twice (one re-dial — the listing the first session left
+open must be gone — then `'fail'`), sends Exit, refuses an upgrade, and sends one
+UpgradeNative whose image is two bytes that loop forever — the agent must answer status 0 and
+then nothing: the hand-off to the staged image is what the test proves, in both bitnesses.
+`test-fs.ps1` drives the same listing requests through the agent's own dispatch against
+directories it builds. `test-screen.ps1` checks on synthetic pixels what a real screen cannot
+pin down — a JPEG's channel order, its pixel offsets and a rectangle taken at any place of a
+frame, and the change detection (every rectangle drawn over the frame before must reproduce
+the one captured, byte for byte) — and then the real displays: their list against
+`Screen.AllScreens`, and a capture against `CopyFromScreen`'s own, channel by channel. A
+session that shows no display must be refused by both commands. With `W_URL` unset the release
 agent prints exactly `result: fail`:
 
 ```
@@ -194,6 +204,17 @@ costs about **650 entries a second**, page by page — a page is cut at 5 s of r
 holds about 3000 entries and the folder reaches the panel a few seconds at a time, where one
 reply holding all of it could not arrive inside the panel's reply budget. A loopback `ws://`
 listener skips both handshakes.
+
+A screenshot of a 2560×1440 display costs about **25 ms** to capture and **20 ms** to encode
+at quality 75 (150–600 KB; up to about 3 MB at the maximum quality on busy content). The
+first screen command pays about half a second more: the Win32 and COM entry points are bound
+then. A screen that stands still is one compare — about **2 ms** — and an 8-byte reply; a
+window that moved costs about **160 ms** of compare and sends only its rectangles. Over a
+loopback `ws://` the panel's live stream holds about **7 fps** there. On the sealed leg the
+same full frame is about **2 s** on the wire, so the stream runs at the panel's default
+2 fps on a quiet display and about 1 fps on one that keeps changing: a higher frame rate
+asked of a changing screen only queues requests until one outruns the panel's 8 s stream
+budget and the chain resynchronizes.
 
 ## For defenders
 

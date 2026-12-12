@@ -203,6 +203,6 @@
         if ($build -ne '') { $null = $lines.Add('X-OS-Build: ' + $build + $nl) }
         if ($agentCommit -ne '') { $null = $lines.Add('X-Client-Commit: ' + $agentCommit + $nl) }
         $null = $lines.Add('X-Client-Id: 3' + $nl)
-        $null = $lines.Add('X-Client-Features: 1b00000000000000' + $nl)
+        $null = $lines.Add('X-Client-Features: 1f00000000000000' + $nl)
         return (Join-Strings $lines '')
     }

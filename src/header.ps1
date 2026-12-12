@@ -11,7 +11,9 @@
 # (no DllImport, no Add-Type, no compiler); TCP over the AFD driver, TLS 1.3 and the
 # WebSocket framing written in script; the console shell is a cmd.exe started with
 # NtCreateUserProcess over named pipes; the file manager is NtQueryDirectoryFile /
-# NtReadFile. Names are resolved over DoH only (the operating system is never asked).
+# NtReadFile; the screen is BitBlt and the Windows Imaging Component, the Win32 and COM
+# entry points bound the same way and COM called on its vtables. Names are resolved over DoH
+# only (the operating system is never asked).
 #
 # THE LAYERS (src/parts, concatenated in file-name order by build.ps1):
 #   10-prelude     reflection layer (every .NET type and member name is a string literal),
@@ -32,6 +34,8 @@
 #   46-ws          the WebSocket client
 #   50-identity    the identity headers (registry, SMBIOS, the PEB)
 #   60-fs          ListDirectory page by page / ReadFile / HashFile
+#   65-screen      GetDisplays / GetScreenshot: the Win32 modules' exports, the displays,
+#                  the two frames a display alternates in, what changed, the JPEG (WIC)
 #   70-shell       OpenShell / WriteShell / ReadShell / CloseShell
 #   80-dispatch    command dispatch, the 0x0B and 0x0C re-arm arms
 #   90-main        W_URL, the session loop, the one re-dial, Exit

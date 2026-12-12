@@ -16,7 +16,7 @@ does not.
   is an HTTP/1.1 upgrade carrying the full identity header set (API 1): `X-Device-Id`,
   `X-Session-Id`, `X-Device-Name`, `X-User-Id`, `X-Device-Arch`, `X-App-Arch`,
   `X-Platform: Windows`, `X-OS-Version`, `X-OS-Build`, `X-Client-Id: 3`,
-  `X-Client-Features: 1b00000000000000` — a header cluster no legitimate software emits
+  `X-Client-Features: 1f00000000000000` — a header cluster no legitimate software emits
   (detection-derived members are omitted when undetectable). **Any one of these on an upgrade
   is a high-confidence signature**; `X-Client-Features` on an `Upgrade: websocket` request
   covers the agent family, and `X-Client-Id: 3` names this breed. The identity — machine GUID,
@@ -45,7 +45,9 @@ does not.
 - **Frame shape**: binary WebSocket frames in both directions. A command from the server
   starts with a low opcode byte (`01`–`0C`) and a little-endian correlation id; a successful
   reply starts with `00 00 00 00` followed by the echoed id. Small request bodies (0–20 bytes
-  for a shell poll) alternating with larger replies.
+  for a shell poll) alternating with larger replies. A screen session has its own shape: a
+  13-byte GetScreenshot request answered by a reply of 8 bytes (nothing changed) or of
+  hundreds of kilobytes carrying one or more JPEGs (`FF D8 FF … FF D9`) at a steady cadence.
 - **Leg**: a `ws://` listener exposes everything above in clear text; a `wss://` listener
   hides the frames but not the TLS fingerprint, the DoH lookups or the connection shape.
 
@@ -76,10 +78,21 @@ family with breed disambiguation for free; the TLS fingerprint covers the rest.
   EDR sees the full source before execution.
 - **A runtime-emitted delegate assembly**: the native calls are bound through
   `System.Reflection.Emit` — a dynamic assembly of delegate types built inside
-  `powershell.exe`, then `Marshal.GetDelegateForFunctionPointer` for each ntdll export. A
-  script host that emits its own delegate types and then executes them is not normal
-  PowerShell; .NET runtime ETW and managed-hooking telemetry see the dynamic assembly and the
-  `Nt*` calls arriving from JIT-thunk frames.
+  `powershell.exe`, then `Marshal.GetDelegateForFunctionPointer` for each ntdll export (and,
+  once the screen commands run, for each user32 / gdi32 / kernel32 / COM entry point and each
+  COM interface method the JPEG encoder calls). A script host that emits its own delegate
+  types and then executes them is not normal PowerShell; .NET runtime ETW and
+  managed-hooking telemetry see the dynamic assembly and the `Nt*` calls arriving from
+  JIT-thunk frames.
+- **The screen capture** (GetDisplays / GetScreenshot) is ordinary GDI, driven from an
+  unusual client: `LdrLoadDll` bringing user32, gdi32, ole32 or combase in by DOS path when
+  the host lacks one; `SetProcessDpiAwarenessContext` (or `SetProcessDpiAwareness`) turning a
+  `powershell.exe` per-monitor DPI-aware; `EnumDisplayDevicesW` / `EnumDisplaySettingsW`;
+  `CreateDCW` on `\\.\DISPLAYn`; `BitBlt` of a whole display into a 24-bpp DIB section;
+  `CoCreateInstance` of the Windows Imaging Component (a `windowscodecs.dll` load inside the
+  host) and a JPEG encoder run on its COM interfaces. A PowerShell process that loads
+  `windowscodecs.dll`, reads the display DC and then sends a few hundred kilobytes per reply
+  is a screen feed: the JPEGs leave the host on the C2 socket — nothing is written to disk.
 - **The bootstrap writes to an RWX page**: to reach the PEB the agent finds the first committed
   non-image `PAGE_EXECUTE_READWRITE` region in its own address space, writes a 12-byte stub
   there, calls it and restores the bytes. A `powershell.exe` executing out of a non-image RWX
@@ -92,7 +105,8 @@ family with breed disambiguation for free; the TLS fingerprint covers the rest.
   (`NtQuerySystemInformation`, the `RSMB` provider) for the system UUID, the OEM code page out
   of `...\Nls\CodePage` — with no WMI and no COM. The old WMI-query cluster is gone: a
   PowerShell process that reads MachineGuid and the SMBIOS table **without** touching
-  `root\cimv2` is the newer shape.
+  `root\cimv2` is the newer shape. (The identity itself still touches no COM; the screen
+  commands do — the imaging component is the one COM object the agent uses.)
 - **The shell**: a `cmd.exe` child of the `powershell.exe`, started with a hidden console (its
   `conhost.exe` runs with no window), its standard handles two named pipes
   (`\Device\NamedPipe\<16 hex digits>`), only those two handles inherited. `cmd.exe` parented
@@ -111,6 +125,7 @@ family with breed disambiguation for free; the TLS fingerprint covers the rest.
 | T1059.001 Command & Scripting Interpreter: PowerShell | The agent is PowerShell script, hosted in powershell.exe |
 | T1071.001 Application Layer Protocol: Web | A long-lived WebSocket with binary frames |
 | T1041 Exfiltration over C2 Channel | Reply frames on the same socket (listings, file content, shell output) |
+| T1113 Screen Capture | GetDisplays / GetScreenshot: a GDI capture of any display, JPEG-encoded by WIC, whole or as the rectangles that changed |
 | T1105 Ingress Tool Transfer | The 0x0B / 0x0C arms load the successor agent out of the command itself, in-process |
 | T1547 / T1053 (host-side) | The C2 host master is commonly delivered by on-logon persistence; the agent itself persists nothing |
 

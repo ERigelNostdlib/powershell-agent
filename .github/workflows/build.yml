@@ -97,7 +97,9 @@ jobs:
   # ═════════════════════════════════════════════════════════════════════════
   # Test — the native probes and the vectors on real Windows PowerShell 5.1
   # (the in-box target host, not pwsh): the ntdll bootstrap, the RFC / NIST crypto
-  # vectors, the identity, the file manager, the console shell, the offline network
+  # vectors, the identity, the file manager, the console shell, the screen (the encoder's
+  # layout and the change detection on synthetic pixels, then the real displays - on a
+  # session that shows none both commands must be refused), the offline network
   # checks, and the BUILT agent end to end against a loopback stand-in for the panel's
   # hub (tests/test-agent.ps1: the command battery, the one re-dial, Exit, a refused
   # dial, and the 0x0C hand-over — a two-byte staged image takes the thread). Every
@@ -126,6 +128,7 @@ jobs:
               @{ f = 'tests/test-identity.ps1'; a = @() },
               @{ f = 'tests/test-fs.ps1';      a = @() },
               @{ f = 'tests/test-shell.ps1';   a = @() },
+              @{ f = 'tests/test-screen.ps1';  a = @() },
               @{ f = 'tests/test-net.ps1';     a = @('-NoNetwork') },
               @{ f = 'tests/test-agent.ps1';   a = @('-SkipBuild') })) {
             Write-Host "=== $($t.f)"

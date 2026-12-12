@@ -3,7 +3,8 @@
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-agent.ps1 [-X86] [-SkipBuild]
 # The release flavor runs (the debug flavor blocks on its popups). Scenarios:
 #   commands  the command battery (listings whole and page by page, CLOSE, malformed
-#             requests; read, hash, shell), then two server-side closes: one re-dial - the
+#             requests; read, hash, shell; the displays and screenshots), then two
+#             server-side closes: one re-dial - the
 #             listing the first session left open died with it - then the agent ends on its
 #             own with the one output line 'result: fail'
 #   exit      an Exit command: acknowledged, then the process ends (no output at all)

@@ -5,6 +5,8 @@
     # Offsets are the two real layouts of the structures - x64 and x86.
 
     function MemWr8([IntPtr]$p, [int]$off, [int]$v) { $null = CallStatic $marshal 'WriteByte' @([IntPtr]$p, [int]$off, [byte]$v) }
+    # A 32-bit constant out of hex, without the sign-bit trap of a 0x80000000+ literal.
+    function Hx([string]$h) { return [Convert]::ToUInt32($h, 16) }
     # ULONG fields that may carry the sign bit: cast to int32 would refuse them.
     function MemWrU32([IntPtr]$p, [int]$off, [uint32]$v) {
         $t = [BitConverter]::GetBytes([uint32]$v)

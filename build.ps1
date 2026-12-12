@@ -156,7 +156,7 @@ foreach ($t in @('release', 'debug')) {
     if ([regex]::Matches($text, 'function Invoke-Agent').Count -ne 1) { throw "$t flavor must carry exactly one 'function Invoke-Agent' (the fetch-contract needle AND the one-symbol contract)" }
     if ($text.Length -le 200) { throw "$t flavor too short ($($text.Length) chars)" }
     if (-not $text.Contains("ReadEnv 'W_URL'")) { throw "$t flavor lost its one input (ReadEnv 'W_URL')" }
-    if (-not $text.Contains("'X-Client-Features: 1b00000000000000'")) { throw "$t flavor lost its capability mask (Shell + FileSystem + 0x0B + 0x0C)" }
+    if (-not $text.Contains("'X-Client-Features: 1f00000000000000'")) { throw "$t flavor lost its capability mask (Shell + FileSystem + Display + 0x0B + 0x0C)" }
     $errs = $null
     [System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$null, [ref]$errs) | Out-Null
     if ($errs -and $errs.Count -gt 0) {

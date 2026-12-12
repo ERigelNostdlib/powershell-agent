@@ -170,6 +170,8 @@
             }
             elseif ($op -eq 6) { $r = Fs-Read (Slice $frame 5 $n) }
             elseif ($op -eq 7) { $r = Fs-Hash (Slice $frame 5 $n) }
+            elseif ($op -eq 8) { $r = Screen-ListDisplays }
+            elseif ($op -eq 9) { $r = Screen-Shot (Slice $frame 5 $n) }
             elseif ($op -eq 10) { $script:exiting = $true; $r = Bare 0 }
             elseif ($op -eq 11) { $r = Bare (Invoke-UpgradeNet (Slice $frame 5 $n)) }
             elseif ($op -eq 12) { $r = Bare (Invoke-UpgradeNative (Slice $frame 5 $n)) }

@@ -12,8 +12,9 @@
 # WebSocket framing written in script; the console shell is a cmd.exe started with
 # NtCreateUserProcess over named pipes; the file manager is NtQueryDirectoryFile /
 # NtReadFile; the screen is BitBlt and the Windows Imaging Component, the Win32 and COM
-# entry points bound the same way and COM called on its vtables. Names are resolved over DoH
-# only (the operating system is never asked).
+# entry points bound the same way and COM called on its vtables. A name is dialed through
+# the Cloudflare edge addresses first and resolved over DoH only when none of them serves
+# it (the operating system is never asked).
 #
 # THE LAYERS (src/parts, concatenated in file-name order by build.ps1):
 #   10-prelude     reflection layer (every .NET type and member name is a string literal),
@@ -30,8 +31,10 @@
 #   32-ecc         secp256r1: Jacobian arithmetic, the P-256 ladder, ECDH
 #   40-sock        TCP over \Device\Afd\Endpoint
 #   42-tls         the TLS 1.3 client (TLS_CHACHA20_POLY1305_SHA256, secp256r1)
-#   44-http        URL parsing, HTTP response heads, DNS over HTTPS
-#   46-ws          the WebSocket client
+#   44-http        URL parsing, HTTP response heads, DNS over HTTPS (the fallback:
+#                  what a name the edge addresses did not serve is resolved through)
+#   46-ws          the WebSocket client: the edge addresses a name is dialed through
+#                  first, the opening handshake, frames
 #   50-identity    the identity headers (registry, SMBIOS, the PEB)
 #   60-fs          ListDirectory page by page / ReadFile / HashFile
 #   65-screen      GetDisplays / GetScreenshot: the Win32 modules' exports, the displays,

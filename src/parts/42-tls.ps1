@@ -266,14 +266,17 @@
     }
 
     # ── the stream the layers above use ───────────────────────────────────────────
-    # Conn-Open: socket + handshake. $null on failure.
-    function Conn-Open($addr, [int]$port, [bool]$secure, [string]$hname, [int64]$rto) {
-        $s = Sock-Create $addr $port
-        if (-not $s) { return $null }
+    # Conn-Open: socket + handshake. $null on failure, the reason in $script:dialErr
+    # ('connect', or the handshake's own $c.err). $connectSec bounds the TCP connection.
+    function Conn-Open($addr, [int]$port, [bool]$secure, [string]$hname, [int64]$rto, [int]$connectSec = 5) {
+        $script:dialErr = ''
+        $script:dialStatus = -1
+        $s = Sock-Create $addr $port $connectSec
+        if (-not $s) { $script:dialErr = 'connect'; return $null }
         $c = @{ s = $s; secure = $secure; hs = 0; cKey = $null; sKey = $null; cIv = $null; sIv = $null; cSeq = [uint64]0; sSeq = [uint64]0; tr = $null; hb = $null; priv = $null; raw = $null; hsSecret = $null; svSecret = $null; pend = $null; poff = 0; rto = $rto; err = '' }
         if ($secure) {
             $c.tr = New-Object 'System.Collections.ArrayList'
-            if (-not (Tls-Start $c $hname)) { Conn-Close $c; return $null }
+            if (-not (Tls-Start $c $hname)) { $script:dialErr = ('' + $c.err); Conn-Close $c; return $null }
         }
         return $c
     }

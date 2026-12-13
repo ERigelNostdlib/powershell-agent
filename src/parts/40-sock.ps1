@@ -16,7 +16,9 @@
     #   buf   staging copy (cap bytes) to    one relative timeout
     #   bd    bind request             ct    connect request
 
-    function Sock-Create($addr, [int]$port) {
+    # $connectSec bounds the TCP connection (5, as PIA; a caller that tries many
+    # addresses in a row may name less).
+    function Sock-Create($addr, [int]$port, [int]$connectSec = 5) {
         # sockaddr for $addr (@{ v6; b = 16 bytes }) or the wildcard of its family.
         $fam = 2
         if ($addr.v6) { $fam = 23 }
@@ -62,11 +64,13 @@
         if ($st -lt 0) { Sock-Close $s; return $null }
 
         # AFD_CONNECT_INFO: UseSAN, Root, Unknown (pointer-sized, all zero), then the
-        # peer's address. Five seconds to connect, as PIA.
+        # peer's address. Only STATUS_SUCCESS is a connection: a wait that timed out
+        # (STATUS_TIMEOUT, a positive status) leaves the request pending - that socket is
+        # dead, not connected.
         $ciLen = (3 * $ptrSize) + $saLen
         Sock-SetAddr $s.ct (3 * $ptrSize) $fam $addr.b $port
-        $st = Sock-Ioctl $s ([uint32]0x12007) $s.ct ([uint32]$ciLen) ([IntPtr]::Zero) 0 (Timeout-Ticks 5)
-        if ($st -lt 0) { Sock-Close $s; return $null }
+        $st = Sock-Ioctl $s ([uint32]0x12007) $s.ct ([uint32]$ciLen) ([IntPtr]::Zero) 0 (Timeout-Ticks $connectSec)
+        if ($st -ne 0) { Sock-Close $s; return $null }
         return $s
     }
     function Sock-Close($s) {

@@ -102,7 +102,8 @@ jobs:
   # session that shows none both commands must be refused), the offline network
   # checks, and the BUILT agent end to end against a loopback stand-in for the panel's
   # hub (tests/test-agent.ps1: the command battery, the one re-dial, Exit, a refused
-  # dial, and the 0x0C hand-over — a two-byte staged image takes the thread). Every
+  # dial, the dial order — the edge addresses a name is dialed through, then the
+  # resolver — and the 0x0C hand-over, a two-byte staged image takes the thread). Every
   # probe runs the RELEASE paths (the debug flavor pops blocking MessageBoxes — it would
   # park an unattended runner forever).
   # ═════════════════════════════════════════════════════════════════════════

@@ -1,8 +1,9 @@
     # ── 90-main.ps1 ─ the main loop ───────────────────────────────────────────────
     # PIA's lifecycle: W_URL names the WebSocket listener - the only input, no fallback.
     # The first dial that fails ends the agent ('fail'). A session that drops is re-dialed
-    # once, immediately; when that fails too the agent ends ('fail'). The session key and
-    # the resolved address survive a re-dial; the shells do not (the panel reopens them).
+    # once, immediately; when that fails too the agent ends ('fail'). The session key, the
+    # edge address that took the dial and a resolved name survive a re-dial; the shells do
+    # not (the panel reopens them).
     $ErrorActionPreference = 'Stop'
     Dbg '[1] start' ('pid ' + $PID + ' ps ' + $PSVersionTable.PSVersion) #dbg
     $script:wurl = ReadEnv 'W_URL'

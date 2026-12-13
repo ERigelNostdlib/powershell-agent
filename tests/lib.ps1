@@ -103,3 +103,27 @@ function Stop-LoopbackPeer($peer) {
         if ($left.Count -gt 0) { Start-Sleep -Milliseconds 100 }
     }
 }
+
+# The agent text with two changes for the dial-order scenarios (tests/test-agent.ps1, and
+# the panel-obfuscated texts a run may build from its output): the edge list swapped for the
+# five loopback addresses tests/dialpeer.py plays, and the resolver replaced by a marker -
+# Dns-Query appends "<name>|<aaaa>" to <temp>\c2-ps-dial-asked.txt and answers nothing. The
+# marker line is written in the agent's own idiom (reflection, string member names), so the
+# text still goes through the panel's obfuscator. Throws when a patch point is not found
+# exactly once.
+function New-EdgeAgentText([string]$agentSource) {
+    $t = $agentSource
+    $head = '$script:edgeAddrText = @('
+    $i = $t.IndexOf($head)
+    if ($i -lt 0 -or $t.IndexOf($head, ($i + 1)) -ge 0) { throw "FAIL: the agent text does not carry exactly one edge list ($head)" }
+    $j = $t.IndexOf("`n", $i)
+    $t = $t.Substring(0, $i) + '$script:edgeAddrText = @(''127.0.0.1'', ''127.0.0.2'', ''127.0.0.3'', ''127.0.0.4'', ''127.0.0.5'')' + $t.Substring($j)
+    $sig = 'function Dns-Query([string]$name, [bool]$aaaa) {'
+    $i = $t.IndexOf($sig)
+    if ($i -lt 0 -or $t.IndexOf($sig, ($i + 1)) -ge 0) { throw "FAIL: the agent text does not carry exactly one resolver entry ($sig)" }
+    $mark = ' $askPath = [string](@(CallStatic (ResolveM ''System.IO.Path'') ''GetTempPath'' @())[0]) + ''c2-ps-dial-asked.txt''; $null = CallStatic (ResolveM ''System.IO.File'') ''AppendAllText'' @([string]$askPath, [string]($name + ''|'' + $aaaa + [char]10)); return $null'
+    $t = $t.Replace($sig, $sig + $mark)
+    return $t
+}
+# The marker file New-EdgeAgentText's resolver writes, one line per ask.
+function Get-DialAskMarker { return (Join-Path ([IO.Path]::GetTempPath()) 'c2-ps-dial-asked.txt') }

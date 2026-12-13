@@ -1,9 +1,11 @@
-# Network probe: AFD socket, TLS 1.3, DoH, WebSocket on the real host.
+# Network probe: AFD socket, TLS 1.3, DoH, WebSocket, the dial order (the edge addresses a
+# name is dialed through, then the resolver).
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-net.ps1 [-NoNetwork] [-NoLoopback]
-# (-NoNetwork skips the public endpoints; -NoLoopback skips the peer, which needs python)
-# The network section talks to public endpoints only (Cloudflare / Google DoH) and to a
-# loopback WebSocket peer the test starts itself (tests/wspeer.py, stdlib Python); the
-# agent never touches any of it.
+# (-NoNetwork skips the public endpoints; -NoLoopback skips the peers, which need python)
+# The network section talks to public endpoints only (the Cloudflare / Google DoH resolvers,
+# and the Cloudflare edge under two names that are no listener) and to loopback peers the
+# test starts itself (tests/wspeer.py, tests/dialpeer.py, stdlib Python); the agent never
+# touches any of it outside these calls.
 param([switch]$NoNetwork, [switch]$NoLoopback)
 $ErrorActionPreference = 'Stop'
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'lib.ps1')
@@ -61,6 +63,10 @@ $a = Resolve-Host '127.0.0.1' $false
 Assert-True ($a -and $a.b[0] -eq 127) 'Resolve-Host answers a literal locally'
 $a = Resolve-Host 'localhost' $true
 Assert-True ($a -and $a.v6 -and $a.b[15] -eq 1) 'Resolve-Host answers localhost locally'
+$a = Resolve-Host 'localhost' $false
+Assert-True ($a -and -not $a.v6 -and $a.b[0] -eq 127 -and $a.b[3] -eq 1 -and $a.b[1] -eq 0 -and $a.b[2] -eq 0) 'Resolve-Host answers localhost with 127.0.0.1, byte for byte'
+$a = Resolve-Host 'db.localhost' $false
+Assert-True ($a -and -not $a.v6 -and $a.b[0] -eq 127 -and $a.b[3] -eq 1) 'Resolve-Host answers a .localhost name with 127.0.0.1'
 Assert-True ((Resolve-Host '127.0.0.1' $true) -eq $null) 'an IPv4 literal has no AAAA'
 
 if (-not $NoNetwork) {
@@ -153,6 +159,33 @@ if (-not $NoNetwork) {
     Write-Host ("      body {0} bytes" -f $bt)
     Conn-Close $c
 
+    # ── the edge addresses over TLS: a name the edge serves, one it refuses ──
+    # (the Cloudflare edge under two public names that are not the agent's listener: the edge
+    # answers the handshake for the one it serves and aborts it for the other)
+    $edge = Parse-Addr $script:edgeAddrText[0]
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $c = Conn-Open $edge 443 $true 'www.google.com' (Timeout-Ticks 20) $script:edgeConnectSec
+    $sw.Stop()
+    Assert-True ($c -eq $null) 'the edge aborts the handshake for a name it does not serve'
+    Write-Host ("      a refused edge address: {0} ms ({1})" -f $sw.ElapsedMilliseconds, $script:dialErr)
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $c = Conn-Open $edge 443 $true 'www.cloudflare.com' (Timeout-Ticks 20) $script:edgeConnectSec
+    Assert-True ($c -ne $null) 'the edge takes the handshake for a name it serves'
+    $u = Parse-Url 'wss://www.cloudflare.com/'
+    $ok = Ws-Handshake $c $u ''
+    $sw.Stop()
+    Conn-Close $c
+    Assert-True (-not $ok -and $script:dialErr -like 'HTTP *') ('a web page answers the upgrade with an error, not 101: ' + $script:dialErr)
+    Write-Host ("      a served edge address, short of 101: {0} ms ({1})" -f $sw.ElapsedMilliseconds, $script:dialErr)
+
+    # an address nobody answers (a documentation range nothing routes to): the connect limit
+    # holds and the dial is a failure with no HTTP answer - nothing a name could be marked by
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $c = Conn-Open (Parse-Addr '192.0.2.1') 443 $true 'x' (Timeout-Ticks 20) 1
+    $sw.Stop()
+    Assert-True ($c -eq $null -and $script:dialStatus -lt 0 -and $script:dialErr -eq 'connect') ('an address nobody answers: no connection inside its limit (' + $sw.ElapsedMilliseconds + ' ms, ' + $script:dialErr + '), and no HTTP answer')
+    Write-Host ("      an address nobody answers: {0} ms ({1})" -f $sw.ElapsedMilliseconds, $script:dialErr)
+
 }
 
 if (-not $NoLoopback) {
@@ -188,6 +221,266 @@ if (-not $NoLoopback) {
     } finally {
         Stop-LoopbackPeer $peer
         Remove-Item $resFile -ErrorAction SilentlyContinue
+    }
+
+    # ── the dial order: a NAME goes through the edge addresses first, then the resolver ──
+    # tests/dialpeer.py plays a content network's edge on five loopback addresses (the
+    # agent's list, swapped for them here) and the listener behind it on 127.0.0.9. The
+    # resolver is this test's stand-in: it records every ask and how many edge attempts the
+    # peer had logged at that moment, then hands out the listener's address. And what marks a
+    # name as not on the edge is checked here too: only a complete HTTP answer (anything but
+    # 101) from EVERY address does; a dial that falls short of an answer - no connection, a
+    # failed handshake, no reply - proves nothing and leaves the list to be tried again.
+    # Everything runs on the loopback: plain ws:// throughout, except scenario 5.
+    $script:dialLog = ''
+    $script:askCount = 0
+    $script:askEdge = -1
+    $realResolve = ${function:Resolve-Host}
+    function Read-DialLog {
+        # the peer appends a line per event and holds the file only while it writes
+        $text = ''
+        for ($i = 0; $i -lt 50; $i++) {
+            try { $text = [IO.File]::ReadAllText($script:dialLog); break } catch { Start-Sleep -Milliseconds 40 }
+        }
+        $out = @()
+        foreach ($l in $text.Split([char]10)) {
+            $l = $l.Trim()
+            if ($l -eq '') { continue }
+            try { $out += ($l | ConvertFrom-Json) } catch { }
+        }
+        # unwrapped: the callers pipe the events (a comma-wrapped array would arrive at
+        # Where-Object as ONE object)
+        return $out
+    }
+    # The addresses dialled so far, as the peer logged them (unwrapped - see Read-DialLog).
+    function Get-EdgeDials { return @(Read-DialLog | Where-Object { $_.event -eq 'connect' -and $_.addr -ne '127.0.0.9' } | ForEach-Object { $_.addr }) }
+    function Reset-DialState { $script:edgeHit = @{}; $script:edgeMiss = @{}; $script:askCount = 0; $script:askEdge = -1; $script:conLines = @(); $script:answerName = $true }
+    $script:answerName = $true
+    # The debug voice. 46-ws.ps1's dial lines are tagged (the built release flavor drops
+    # them; the raw part dot-sourced here keeps them) - in this test the voice records.
+    function Con([string]$line) { $script:conLines = $script:conLines + @($line) }
+    # The stand-in for the agent's resolver - it replaces Resolve-Host from here on. An
+    # address literal or a localhost name is still the agent's own local answer; a NAME is
+    # an ask, answered with the listener's address.
+    function Resolve-Host([string]$name, [bool]$aaaa) {
+        if ((Parse-Addr $name) -or $name.ToLower() -eq 'localhost' -or $name.ToLower().EndsWith('.localhost')) { return (& $realResolve $name $aaaa) }
+        $script:askCount = $script:askCount + 1
+        $script:askEdge = @(Get-EdgeDials).Count
+        # scenario 5 below turns this off: the resolver then answers nothing
+        if (-not $script:answerName) { return $null }
+        $b = New-Object 'byte[]' 16
+        $b[0] = 127; $b[3] = 9
+        return @{ v6 = $false; b = $b }
+    }
+    $ddir = Split-Path -Parent $MyInvocation.MyCommand.Path
+
+    # 1. every address refuses, each in its own way - closed at once, a 404, closed after the
+    #    request, a connection refused (127.0.0.6 has no listener), closed at once: the
+    #    resolver is asked once, after the last of them, and the listener is dialled through
+    #    it. Only one address gave a complete HTTP answer, so nothing is proved about the
+    #    name: it is not marked, and the next dial tries every address again.
+    $script:dialLog = Join-Path ([IO.Path]::GetTempPath()) ('c2-ps-dial-' + [Guid]::NewGuid().ToString('N') + '.jsonl')
+    $peer = Start-LoopbackPeer (Join-Path $ddir 'dialpeer.py') $script:dialLog @('refuse', $script:dialLog) 15 '[dial: mixed refusals] '
+    try {
+        $port = $peer.port
+        $script:edgeAddrText = @('127.0.0.1', '127.0.0.2', '127.0.0.3', '127.0.0.6', '127.0.0.5')
+        Reset-DialState
+        $w = Ws-Open "ws://Panel.Test:$port/edge?x=1" "X-Probe: a`r`n"
+        Assert-True ($w -ne $null) 'five addresses refuse (one of them is not listening), then the resolver: the dial goes through'
+        Ws-Close $w
+        $dials = (Get-EdgeDials) -join ','
+        Assert-True ($dials -eq '127.0.0.1,127.0.0.2,127.0.0.3,127.0.0.5') ('the addresses are dialled in order, each once (' + $dials + ')')
+        Assert-True ($script:askCount -eq 1) 'the resolver is asked exactly once'
+        Assert-True ($script:askEdge -eq 4) '... after every address had been tried (the peer had all four attempts logged when it was asked)'
+        Assert-True (-not $script:edgeMiss.ContainsKey('panel.test')) 'a dial where an address fell short of an HTTP answer proves nothing about the name: it is not marked'
+        # requests the peer read before answering or closing: the 404, the silent close
+        # after the request, and the listener's (the two closed at once read nothing)
+        $reqs = @(Read-DialLog | Where-Object { $_.event -eq 'request' })
+        Assert-True ($reqs.Count -eq 3) ('every request the peer could read is logged (' + $reqs.Count + ')')
+        foreach ($r in $reqs) {
+            Assert-True ($r.first -eq 'GET /edge?x=1 HTTP/1.1' -and $r.host -eq "Panel.Test:$port" -and $r.upgrade -eq 'websocket' -and $r.version -eq '13' -and $r.probe -eq 'a') ('each dial carried the name, the path and the extra header line: ' + $r.addr + ' ' + $r.first + ' Host ' + $r.host)
+        }
+        Assert-True (@($reqs | Where-Object { $_.addr -eq '127.0.0.9' }).Count -eq 1) 'the listener address was dialled last - through the resolver'
+        # the debug lines: one per address, in order, each with why it fell short
+        $lines = $script:conLines
+        $saw = $lines -join ' | '
+        Assert-True ($lines.Count -eq 6 -and $lines[0].StartsWith('[dial] 127.0.0.1 refused: ') -and $lines[1] -eq '[dial] 127.0.0.2 refused: HTTP 404' -and $lines[2] -eq '[dial] 127.0.0.3 refused: no answer' -and $lines[3] -eq '[dial] 127.0.0.6 refused: connect' -and $lines[4].StartsWith('[dial] 127.0.0.5 refused: ') -and $lines[5] -eq '[dial] no edge address served the name - resolving it') ('the debug lines name every address and why it fell short: ' + $saw)
+        # the same name again: every address is tried again
+        $w = Ws-Open "ws://panel.test:$port/again" "X-Probe: b`r`n"
+        Assert-True ($w -ne $null) 'the same name dials again'
+        Ws-Close $w
+        Assert-True (@(Get-EdgeDials).Count -eq 8) '... through every address again (nothing proved the edge does not serve the name)'
+        Assert-True ($script:askCount -eq 2) '... and the resolver answers again'
+    } finally {
+        Stop-LoopbackPeer $peer
+        Remove-Item $script:dialLog -ErrorAction SilentlyContinue
+    }
+
+    # 2. every address ANSWERS - a complete 404 from each: the edge was reached and does not
+    #    serve the name. The name is marked, and the next dial goes straight to the resolver.
+    $script:dialLog = Join-Path ([IO.Path]::GetTempPath()) ('c2-ps-dial-' + [Guid]::NewGuid().ToString('N') + '.jsonl')
+    $peer = Start-LoopbackPeer (Join-Path $ddir 'dialpeer.py') $script:dialLog @('reject', $script:dialLog) 15 '[dial: every address answers] '
+    try {
+        $port = $peer.port
+        $script:edgeAddrText = @('127.0.0.1', '127.0.0.2', '127.0.0.3', '127.0.0.4', '127.0.0.5')
+        Reset-DialState
+        $w = Ws-Open "ws://panel.test:$port/one" "X-Probe: c`r`n"
+        Assert-True ($w -ne $null) 'five addresses answer 404, then the resolver: the dial goes through'
+        Ws-Close $w
+        $dials = (Get-EdgeDials) -join ','
+        Assert-True ($dials -eq '127.0.0.1,127.0.0.2,127.0.0.3,127.0.0.4,127.0.0.5') ('the addresses are dialled in order, each once (' + $dials + ')')
+        Assert-True ($script:askCount -eq 1 -and $script:askEdge -eq 5) 'the resolver is asked once, after every address'
+        $answers = @(Read-DialLog | Where-Object { $_.event -eq 'answer' })
+        Assert-True ($answers.Count -eq 6 -and @($answers | Where-Object { $_.status -eq 404 }).Count -eq 5 -and @($answers | Where-Object { $_.status -eq 101 }).Count -eq 1) ('five complete 404 answers, then the listener''s 101 (' + $answers.Count + ' answers)')
+        $lines = $script:conLines
+        Assert-True ($lines.Count -eq 6 -and @($lines | Where-Object { $_ -like '*refused: HTTP 404' }).Count -eq 5) ('the debug lines name five complete answers: ' + ($lines -join ' | '))
+        Assert-True $script:edgeMiss.ContainsKey('panel.test') 'a complete answer other than 101 from EVERY address marks the name: the edge does not serve it'
+        $w = Ws-Open "ws://panel.test:$port/two" "X-Probe: d`r`n"
+        Assert-True ($w -ne $null) 'the same name dials again'
+        Ws-Close $w
+        Assert-True (@(Get-EdgeDials).Count -eq 5) '... without dialling the addresses again: every one of them answered for that name'
+        Assert-True ($script:askCount -eq 2) '... straight through the resolver'
+    } finally {
+        Stop-LoopbackPeer $peer
+        Remove-Item $script:dialLog -ErrorAction SilentlyContinue
+    }
+
+    # 3. four addresses answer, one falls short (a connection refused): not every address
+    #    answered, so nothing is proved - the name is not marked and the next dial tries
+    #    them all again.
+    $script:dialLog = Join-Path ([IO.Path]::GetTempPath()) ('c2-ps-dial-' + [Guid]::NewGuid().ToString('N') + '.jsonl')
+    $peer = Start-LoopbackPeer (Join-Path $ddir 'dialpeer.py') $script:dialLog @('reject', $script:dialLog) 15 '[dial: four answer, one falls short] '
+    try {
+        $port = $peer.port
+        $script:edgeAddrText = @('127.0.0.1', '127.0.0.2', '127.0.0.3', '127.0.0.6', '127.0.0.4')
+        Reset-DialState
+        $w = Ws-Open "ws://panel.test:$port/one" "X-Probe: e`r`n"
+        Assert-True ($w -ne $null) 'four addresses answer 404 and one connection is refused, then the resolver: the dial goes through'
+        Ws-Close $w
+        $dials = (Get-EdgeDials) -join ','
+        Assert-True ($dials -eq '127.0.0.1,127.0.0.2,127.0.0.3,127.0.0.4') ('the four addresses that accept a connection were dialled in order (' + $dials + ')')
+        Assert-True ($script:askCount -eq 1 -and $script:askEdge -eq 4) 'the resolver is asked once, after the last address'
+        $lines = $script:conLines
+        Assert-True ($lines.Count -eq 6 -and @($lines | Where-Object { $_ -eq '[dial] 127.0.0.6 refused: connect' }).Count -eq 1 -and @($lines | Where-Object { $_ -like '*refused: HTTP 404' }).Count -eq 4) ('the debug lines: four complete answers and one connection refused: ' + ($lines -join ' | '))
+        Assert-True (-not $script:edgeMiss.ContainsKey('panel.test')) 'one address fell short of an answer: the name is not marked'
+        $w = Ws-Open "ws://panel.test:$port/two" "X-Probe: f`r`n"
+        Assert-True ($w -ne $null) 'the same name dials again'
+        Ws-Close $w
+        Assert-True (@(Get-EdgeDials).Count -eq 8) '... through every address again'
+        Assert-True (-not $script:edgeMiss.ContainsKey('panel.test')) '... and is still not marked'
+    } finally {
+        Stop-LoopbackPeer $peer
+        Remove-Item $script:dialLog -ErrorAction SilentlyContinue
+    }
+
+    # 4. no address can be reached at all (nothing listens on any of them): every dial falls
+    #    short of an answer - the network may simply not be up yet. The name is not marked,
+    #    and the next dial tries them all again. The peer cannot see a connection nobody
+    #    accepts; the debug voice counts the attempts.
+    $script:dialLog = Join-Path ([IO.Path]::GetTempPath()) ('c2-ps-dial-' + [Guid]::NewGuid().ToString('N') + '.jsonl')
+    $peer = Start-LoopbackPeer (Join-Path $ddir 'dialpeer.py') $script:dialLog @('refuse', $script:dialLog) 15 '[dial: nothing reachable] '
+    try {
+        $port = $peer.port
+        $script:edgeAddrText = @('127.0.0.6', '127.0.0.7', '127.0.0.8', '127.0.0.10', '127.0.0.11')
+        Reset-DialState
+        $w = Ws-Open "ws://panel.test:$port/one" "X-Probe: g`r`n"
+        Assert-True ($w -ne $null) 'no address accepts a connection, then the resolver: the dial goes through'
+        Ws-Close $w
+        Assert-True ($script:askCount -eq 1 -and $script:askEdge -eq 0) 'the resolver is asked once'
+        Assert-True (@($script:conLines | Where-Object { $_ -like '*refused: connect' }).Count -eq 5) 'five attempts, none reached an address'
+        Assert-True (-not $script:edgeMiss.ContainsKey('panel.test')) 'no address answered: nothing is proved about the name, it is not marked'
+        $w = Ws-Open "ws://panel.test:$port/two" "X-Probe: h`r`n"
+        Assert-True ($w -ne $null) 'the same name dials again'
+        Ws-Close $w
+        Assert-True (@($script:conLines | Where-Object { $_ -like '*refused: connect' }).Count -eq 10) '... and every address is tried again (ten attempts in all)'
+    } finally {
+        Stop-LoopbackPeer $peer
+        Remove-Item $script:dialLog -ErrorAction SilentlyContinue
+    }
+
+    # 5. the handshake fails: the agent speaks TLS to this plain peer, which is what an edge
+    #    does to a wss:// name it does not serve. A failed handshake falls short of an HTTP
+    #    answer like a refused connection does - the name is not marked, the addresses are
+    #    tried again. (Each attempt costs the agent its ClientHello, so the list is short.)
+    $script:dialLog = Join-Path ([IO.Path]::GetTempPath()) ('c2-ps-dial-' + [Guid]::NewGuid().ToString('N') + '.jsonl')
+    $peer = Start-LoopbackPeer (Join-Path $ddir 'dialpeer.py') $script:dialLog @('reject', $script:dialLog) 15 '[dial: handshake fails] '
+    try {
+        $port = $peer.port
+        $script:edgeAddrText = @('127.0.0.1', '127.0.0.2')
+        Reset-DialState
+        $script:answerName = $false                       # the stand-in resolver answers nothing
+        $w = Ws-Open "wss://panel.test:$port/tls" "X-Probe: i`r`n"
+        Assert-True ($w -eq $null) 'a failed handshake on every address, and a resolver with no answer: no dial'
+        Assert-True (@(Read-DialLog | Where-Object { $_.event -eq 'not-http' }).Count -eq 2) 'each address saw a TLS record, not a request'
+        Assert-True (@($script:conLines | Where-Object { $_ -like '*refused: eof' }).Count -eq 2) ('the debug lines name the failed handshake: ' + ($script:conLines -join ' | '))
+        Assert-True (-not $script:edgeMiss.ContainsKey('panel.test')) 'a failed handshake is no answer: the name is not marked'
+        $w = Ws-Open "wss://panel.test:$port/tls2" "X-Probe: j`r`n"
+        Assert-True ($w -eq $null -and @(Read-DialLog | Where-Object { $_.event -eq 'not-http' }).Count -eq 4) 'the same name dials again: both addresses are tried again'
+    } finally {
+        Stop-LoopbackPeer $peer
+        Remove-Item $script:dialLog -ErrorAction SilentlyContinue
+    }
+
+    # 6. the first address takes the dial: the resolver is never asked. The address is
+    #    remembered: it leads the next dial wherever the list would put it, and when it
+    #    stops taking dials the rest are tried and the resolver ends the ladder.
+    $script:dialLog = Join-Path ([IO.Path]::GetTempPath()) ('c2-ps-dial-' + [Guid]::NewGuid().ToString('N') + '.jsonl')
+    $peer = Start-LoopbackPeer (Join-Path $ddir 'dialpeer.py') $script:dialLog @('accept', $script:dialLog) 15 '[dial: accepted] '
+    try {
+        $port = $peer.port
+        $script:edgeAddrText = @('127.0.0.1', '127.0.0.2', '127.0.0.3', '127.0.0.4', '127.0.0.5')
+        Reset-DialState
+        $w = Ws-Open "ws://panel.test:$port/first" "X-Probe: c`r`n"
+        Assert-True ($w -ne $null) 'the first address takes the dial'
+        Ws-Close $w
+        $dials = (Get-EdgeDials) -join ','
+        Assert-True ($dials -eq '127.0.0.1') ('one address was dialled (' + $dials + ')')
+        Assert-True ($script:askCount -eq 0) 'the resolver is never asked when an address takes the dial'
+        Assert-True ($script:edgeHit['panel.test'] -eq '127.0.0.1') 'the address that took the dial is remembered'
+        Assert-True (-not $script:edgeMiss.ContainsKey('panel.test')) '... and the name is not one the edge answered for'
+        $r = @(Read-DialLog | Where-Object { $_.event -eq 'request' })[0]
+        Assert-True ($r.host -eq "panel.test:$port" -and $r.first -eq 'GET /first HTTP/1.1' -and $r.probe -eq 'c') ('the request carried the name, the path and the extra header line: ' + $r.first + ' Host ' + $r.host)
+        Assert-True (($script:conLines -join ' | ') -eq '[dial] 127.0.0.1 took the dial') ('one debug line, the address that took the dial: ' + ($script:conLines -join ' | '))
+        $script:edgeAddrText = @('127.0.0.2', '127.0.0.3', '127.0.0.1', '127.0.0.4', '127.0.0.5')
+        $w = Ws-Open "ws://panel.test:$port/second" "X-Probe: d`r`n"
+        Assert-True ($w -ne $null) 'the remembered address refuses this time: the rest are tried, then the resolver'
+        Ws-Close $w
+        $dials = (Get-EdgeDials) -join ','
+        Assert-True ($dials -eq '127.0.0.1,127.0.0.1,127.0.0.2,127.0.0.3,127.0.0.4,127.0.0.5') ('the remembered address leads, then the list in order (' + $dials + ')')
+        Assert-True ($script:askCount -eq 1 -and $script:askEdge -eq 6) 'the resolver is asked once, after the last address'
+    } finally {
+        Stop-LoopbackPeer $peer
+        Remove-Item $script:dialLog -ErrorAction SilentlyContinue
+    }
+
+    # 7. an address literal and a localhost name: neither the addresses nor the resolver
+    $script:dialLog = Join-Path ([IO.Path]::GetTempPath()) ('c2-ps-dial-' + [Guid]::NewGuid().ToString('N') + '.jsonl')
+    $peer = Start-LoopbackPeer (Join-Path $ddir 'dialpeer.py') $script:dialLog @('accept', $script:dialLog) 15 '[dial: literal] '
+    try {
+        $port = $peer.port
+        $script:edgeAddrText = @('127.0.0.1', '127.0.0.2', '127.0.0.3', '127.0.0.4', '127.0.0.5')
+        Reset-DialState
+        $w = Ws-Open "ws://127.0.0.9:$port/lit" "X-Probe: e`r`n"
+        Assert-True ($w -ne $null) 'an address literal is dialled straight'
+        Ws-Close $w
+        $dials = @(Get-EdgeDials).Count
+        Assert-True ($dials -eq 0 -and $script:askCount -eq 0) '... through neither the addresses nor the resolver'
+        $w = Ws-Open "ws://localhost:$port/lh" "X-Probe: f`r`n"
+        Assert-True ($w -ne $null) 'a localhost name is dialled straight to loopback'
+        Ws-Close $w
+        Assert-True ($script:askCount -eq 0 -and -not $script:edgeHit.ContainsKey('localhost')) '... through neither the addresses nor the resolver (nothing was remembered as an edge that took it)'
+        $r = @(@(Read-DialLog | Where-Object { $_.event -eq 'request' }) | Where-Object { $_.host -eq "localhost:$port" })
+        Assert-True ($r.Count -eq 1) ('the localhost dial carried its own Host line (localhost:' + $port + ')')
+        foreach ($n in @('127.0.0.1', '::1', 'localhost', 'LOCALHOST', 'a.localhost')) {
+            # Edge-Order returns its list comma-wrapped: assigned, it is the list itself
+            $order = Edge-Order $n
+            Assert-True ($order.Count -eq 0) ('Edge-Order names no address for ' + $n)
+        }
+        $order = Edge-Order 'panel.test'
+        Assert-True (($order -join ',') -eq '127.0.0.1,127.0.0.2,127.0.0.3,127.0.0.4,127.0.0.5') ('Edge-Order names the list, in order, for a NAME (' + ($order -join ',') + ')')
+    } finally {
+        Stop-LoopbackPeer $peer
+        Remove-Item $script:dialLog -ErrorAction SilentlyContinue
     }
 }
 Write-Host 'ALL NET CHECKS PASSED'

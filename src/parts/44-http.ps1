@@ -1,8 +1,8 @@
     # ── 44-http.ps1 ─ URLs, HTTP/1.1 response headers, DNS over HTTPS ─────────────
     # PIA's resolver posture: the agent never asks the operating system for a name.
-    # Every hostname is resolved over DoH (RFC 8484, POST, TLS 1.3) against public
-    # resolvers reached by IP literal, and the answer is remembered for the process's
-    # life - a reconnect never resolves again.
+    # A name the edge addresses did not serve (46-ws.ps1) is resolved over DoH
+    # (RFC 8484, POST, TLS 1.3) against public resolvers reached by IP literal, and the
+    # answer is remembered for the process's life - a reconnect never resolves again.
 
     # ws:// · wss:// · http:// · https:// → @{ secure; host; port; path }, or $null.
     # An IPv6 literal host sits in brackets, as in a URL.
@@ -225,7 +225,7 @@
             if ($lit.v6 -eq $aaaa) { $r = $lit }
         } elseif ($name.ToLower() -eq 'localhost' -or $name.ToLower().EndsWith('.localhost')) {
             $lb = New-Object 'byte[]' 16
-            if ($aaaa) { $lb[15] = 1 } else { $lb[0] = 127 }
+            if ($aaaa) { $lb[15] = 1 } else { $lb[0] = 127; $lb[3] = 1 }
             $r = @{ v6 = $aaaa; b = $lb }
         } else {
             $q = Dns-Query $name $aaaa

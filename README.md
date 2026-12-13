@@ -20,7 +20,7 @@ bitnesses. Every construct is .NET 2.0-safe: no shift operators, no `::new()`, n
 | Bootstrap | `AppBootstrapper`-free: the agent initializes itself — exports table, RWX scan, TEB, PEB — inside `Invoke-Agent`. |
 | TCP | `\Device\Afd\Endpoint` opened with `NtCreateFile`, driven by `NtDeviceIoControlFile`. No Winsock. |
 | TLS 1.3 | Written in script: `TLS_CHACHA20_POLY1305_SHA256`, secp256r1, the RFC 8446 key schedule. **The server certificate is not verified** (PIA's posture). |
-| Name resolution | DNS over HTTPS only, against public resolvers reached by IP literal (AAAA, then A). The operating system is never asked for a name. |
+| Name resolution | A name is **dialed by address first**: through five Cloudflare edge addresses, the name riding each dial as SNI and `Host` (the edge serves the listener or refuses the name). Only a name none of them serves is resolved — DNS over HTTPS, against public resolvers reached by IP literal (AAAA, then A). The operating system is never asked for a name. |
 | WebSocket | RFC 6455 client in script, `ws://` or `wss://`. |
 | Identity | The registry (`MachineGuid`), the SMBIOS system UUID, the PEB's environment and version fields — through ntdll. No WMI, no COM. |
 | File manager | `NtQueryDirectoryFile`, `NtReadFile`, a streamed SHA-256. Logical drives only; a directory too big for one reply is listed page by page. |
@@ -50,8 +50,35 @@ Everything else (identity, machine architecture, OS version) is derived on the t
 ExploitInsecureDeserialization and UpgradeNative. `X-Client-Id` is `3`
 (breed: PowerShell Agent).
 
-**Names are resolved over DoH.** A listener whose name the public resolvers cannot answer is
-unreachable to this agent; an address literal in `W_URL` needs no resolution.
+**How a name is dialed.** `W_URL`'s host decides the path — nothing is ever asked of the
+operating system's resolver:
+
+| The host is | The agent |
+|---|---|
+| an address literal, or `localhost` / `*.localhost` | dials it: no address list, no lookup |
+| any other name | dials it through the **edge addresses first**: `172.66.147.243`, `104.16.6.189`, `162.159.137.1`, `188.114.96.1`, `108.162.192.1`, in that order (`$script:edgeAddrText` in [`src/parts/46-ws.ps1`](src/parts/46-ws.ps1), the one source of the list). Each gets 3 s to accept the connection; the dial is the agent's usual one, with the name as SNI and as `Host`. |
+| …and none of them served it | resolves the name over DoH (AAAA, then A) and dials the answer |
+
+A content network's edge answers on any of its addresses and routes by the name: an address
+that serves the listener answers the upgrade's `101`; one that does not serve it aborts the TLS
+handshake or answers anything but `101` — and a connection that is refused or times out moves
+the dial on just the same. Either way the next address is tried, and **only when no address
+took the dial** does the resolver run. A listener behind Cloudflare is therefore reached with
+**no DNS lookup at all**, on a network that blocks the public DoH resolvers too; a listener
+anywhere else pays the five attempts before the resolver runs (the cost table below has both).
+
+What the process remembers, per name:
+
+- an address that took the dial is dialed **first** on every later dial of that name, the rest
+  of the list behind it if it stops answering;
+- once **every** address has **answered** a name — a complete HTTP reply from each, none the
+  upgrade's `101` — the edge demonstrably does not serve it: the list is skipped on that name's
+  later dials and the resolver is used directly;
+- a dial that falls short of an answer — a connection refused or timed out, a failed handshake,
+  no reply — proves nothing about the name (the network may simply not be up yet), so the list
+  is tried again on the next dial. A `wss://` listener that is not on Cloudflare is refused at
+  the handshake, which is such a case: it pays the five attempts on every dial of the process;
+- an address literal or a localhost name touches neither.
 
 **The listener's TLS must offer ChaCha20-Poly1305.** The agent offers the one suite, so a
 `wss://` listener needs its TLS terminated by a stack that has it: a CDN edge or reverse
@@ -117,7 +144,8 @@ Spoken over one WebSocket connection (API 1):
 
 - The first dial that fails ends the agent (`'fail'`).
 - A session that drops is **re-dialed once, immediately**: the same session id, the same device
-  id, the shells gone. When that dial fails too, the agent ends (`'fail'`).
+  id, the shells gone — through the edge address that took the first dial, or the address the
+  resolver already returned. When that dial fails too, the agent ends (`'fail'`).
 - One thread runs everything, PIA-style: a command is handled to completion before the next
   message is read.
 
@@ -147,8 +175,9 @@ The debug build has two voices. A **topmost MessageBox per milestone** (the csha
 `Diag.Show` contract — WScript.Shell `Popup`, caption `ps-agent dbg <step>`): `[1] start`
 (pid + PS version), `[3] identity`, `[5] session dropped`, `[0x0C] injected`, `[exit] …` on the
 fatal branches. And the same lines on **stdout**, plus one per command (`[cmd] 0x… corrId … ->
-status …`, never for a ReadShell poll) — PIA's `Console.Write`, straight through `NtWriteFile`.
-Hand-debugging only: popups are operator-visible and every one costs a click.
+status …`, never for a ReadShell poll) and one per dial (`[dial] <address> took the dial`, or
+`refused: …` naming why it did not serve the name) — PIA's `Console.Write`, straight through
+`NtWriteFile`. Hand-debugging only: popups are operator-visible and every one costs a click.
 
 CI publishes two rolling pre-releases from `main` with the same asset filename — **the tag is
 the flavor** (the csharp-agent contract): `release` = release flavor, `debug` = debug flavor.
@@ -165,8 +194,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-identity.ps1    #
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-fs.ps1          # list / read / hash, against the OS and the panel's own parser
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-shell.ps1       # the hidden-console shell, its windows, its teardown
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-screen.ps1      # the screen: the encoder's layout, the change detection, the real displays
-powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-net.ps1         # sockets, DoH, TLS 1.3, WebSocket (-NoNetwork keeps it offline)
-powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-agent.ps1       # the BUILT agent end to end, against tests/hubpeer.py
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-net.ps1         # sockets, DoH, TLS 1.3, WebSocket, the dial order (-NoNetwork keeps it offline)
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-agent.ps1       # the BUILT agent end to end, against tests/hubpeer.py and tests/dialpeer.py
 ```
 
 `hubpeer.py` is a loopback stand-in for the panel's agent hub (stdlib Python): it checks the
@@ -177,6 +206,30 @@ every display) — closes the socket twice (one re-dial — the listing the firs
 open must be gone — then `'fail'`), sends Exit, refuses an upgrade, and sends one
 UpgradeNative whose image is two bytes that loop forever — the agent must answer status 0 and
 then nothing: the hand-off to the staged image is what the test proves, in both bitnesses.
+
+`dialpeer.py` stands in for a content network's edge and for the listener behind it (stdlib
+Python, loopback only): one port on six loopback addresses, five of them playing the edge
+addresses the agent tries first — each refusing in its own way, every one answering a complete
+`404`, or the first one taking the dial — and the sixth the address a resolver would hand out.
+Every connection is logged as it
+arrives, so the tests read the order the agent dialed in. `test-net.ps1` swaps the agent's edge
+list for those addresses and replaces the resolver with a stand-in that records every ask:
+
+- every address refuses → the resolver is asked **once, after the last of them**, and the dial
+  goes through the address it returned (a connection refused counts as a refusal);
+- the first address takes the dial → the resolver is **never** asked, and that address leads
+  the next dial of the name wherever the list would put it;
+- a complete answer other than `101` from **every** address marks the name as not on the
+  edge: the next dial resolves it directly;
+- an address that falls short of an answer — a connection refused, a failed handshake, no
+  reply — marks nothing: with even one such address the list is dialed again in full next
+  time, whether the other addresses answered or not;
+- an address literal and a localhost name touch neither.
+
+`test-agent.ps1` runs the same order through the BUILT agent: its text is patched onto the
+peer's addresses with the resolver replaced by a marker (`New-EdgeAgentText` in
+`tests/lib.ps1`), so the marker file shows whether the resolver was asked. An obfuscated
+master cannot be patched — build it from the patched text and pass `-EdgeReady`.
 `test-fs.ps1` drives the same listing requests through the agent's own dispatch against
 directories it builds. `test-screen.ps1` checks on synthetic pixels what a real screen cannot
 pin down — a JPEG's channel order, its pixel offsets and a rectangle taken at any place of a
@@ -192,18 +245,31 @@ powershell -NoProfile -Command "& { `$env:W_URL = `$null; . .\dist\powershell-ag
 
 ## Cost of doing it in script
 
-Measured on one development box (Windows 11, PowerShell 5.1 x64); the 32-bit host measures the
-same. A TLS 1.3 handshake costs about **9 s** (two P-256 scalar multiplications) and a DoH lookup
-about **9 s** (one handshake). The first connection to a named `wss://` listener therefore takes
-about **18 s** where the AAAA answer is usable and about **30 s** where it is not — the failed
-IPv6 attempt costs a second lookup before the A one; every later connection (the address is
-remembered) about 9. Record traffic runs near
+Measured on one development box (Windows 11, PowerShell 5.1 x64); the 32-bit host measures
+the same. A TLS 1.3 handshake costs about **9 s** (two P-256 scalar multiplications), a DoH
+lookup about **9 s** (one handshake), and an edge address that refuses the name about **4 s**
+— the edge's alert ends the handshake after the first of the two. What the first dial of a
+named `wss://` listener costs depends on where the listener is:
+
+| The listener | The first dial | About |
+|---|---|---|
+| behind Cloudflare | one edge address: the connection, the handshake, the upgrade's `101` — no lookup | **10 s** |
+| anywhere else | five refusals, the AAAA lookup, the A lookup, the handshake | **47 s** |
+
+5 × 4 s + 9 s + 9 s + 9 s; the five refusals in a row measure 20 s (the 32-bit host about a
+tenth more for these). The resolver's own path
+(the two lookups and the handshake) is about 26 s of that — a listener not on Cloudflare pays
+the refusals on top of it. An edge address that does not answer costs its 3 s connect limit
+and the dial moves on. Every later connection costs about 9 — through the edge address that
+took the dial, or the resolved address, both remembered — with one exception: a `wss://`
+listener that is not on Cloudflare pays the five attempts again on its re-dial, because a
+refused handshake proves nothing and the list is never skipped for it. Record traffic runs near
 **200 KB/s** in each direction. The agent itself comes up in about 1.5 s; a directory listing
 takes tens of milliseconds and a 5 MiB SHA-256 about 30 ms. A directory too big for one reply
 costs about **650 entries a second**, page by page — a page is cut at 5 s of reading, so it
 holds about 3000 entries and the folder reaches the panel a few seconds at a time, where one
 reply holding all of it could not arrive inside the panel's reply budget. A loopback `ws://`
-listener skips both handshakes.
+listener skips all of it: no address list, no lookup, no handshake.
 
 A screenshot of a 2560×1440 display costs about **25 ms** to capture and **20 ms** to encode
 at quality 75 (150–600 KB; up to about 3 MB at the maximum quality on busy content). The

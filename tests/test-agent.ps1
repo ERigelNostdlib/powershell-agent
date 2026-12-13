@@ -12,19 +12,32 @@
 #   handover  one UpgradeNative whose image is two bytes that loop forever: the agent must
 #             answer status 0 and hand its thread to it - nothing answers afterwards, so
 #             the test ends the process itself (it would never end on its own)
+#   edge-accept   the dial order through the built agent, W_URL naming a NAME (panel.test):
+#                 the first edge address takes the dial, the session runs through it and the
+#                 resolver is never asked (no marker)
+#   edge-refused  every edge address refuses: the resolver is asked (its marker) and,
+#                 answering nothing, the agent ends at once ('result: fail')
+#                 The two edge scenarios run a text lib.ps1 patches (New-EdgeAgentText): the
+#                 edge list on tests/dialpeer.py's five loopback addresses, the resolver
+#                 replaced by a marker. The plain build is patched here.
 #   -Master <path>  run another agent text instead of dist/powershell-agent.ps1 (a file that
 #                   already holds `function Invoke-Agent { ... }`) - the way to prove an
-#                   OBFUSCATED build (the C2 panel's shipped form) still behaves
-param([switch]$X86, [switch]$SkipBuild, [string]$Master = '')
+#                   OBFUSCATED build (the C2 panel's shipped form) still behaves. Such a
+#                   master cannot be patched, so its edge scenarios are skipped unless
+#                   -EdgeReady says it was BUILT from a patched text.
+param([switch]$X86, [switch]$SkipBuild, [string]$Master = '', [switch]$EdgeReady)
 $ErrorActionPreference = 'Stop'
 . (Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'lib.ps1')
+# Names ignore case: the $master this script builds below IS the -Master parameter. Whether
+# the run started from the plain build is read here, before that assignment.
+$plainBuild = ($Master -eq '')
 
 $repo = Split-Path -Parent $PSScriptRoot
 if ($Master -eq '' -and -not $SkipBuild) { $null = & (Join-Path $repo 'build.ps1') }
 $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 if ($X86) { $psExe = Join-Path $env:WINDIR 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe' }
-# The hub peer (tests/hubpeer.py) needs Python on PATH - fail here, before anything is built or run.
-if (-not (Get-Command python -ErrorAction SilentlyContinue)) { throw 'python is not on PATH (tests/hubpeer.py needs it)' }
+# The hub peers (tests/hubpeer.py, tests/dialpeer.py) need Python on PATH - fail here, before anything is built or run.
+if (-not (Get-Command python -ErrorAction SilentlyContinue)) { throw 'python is not on PATH (tests/hubpeer.py and tests/dialpeer.py need it)' }
 $work = Join-Path ([IO.Path]::GetTempPath()) ('c2-ps-agent-' + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Force $work
 
@@ -53,6 +66,22 @@ if ($parseErrors -and $parseErrors.Count -gt 0) {
     throw "FAIL: the master does not parse ($($parseErrors.Count) errors)"
 }
 Write-Host 'ok   the master parses'
+
+# The dial-order master: the agent text with its edge list on the peer's loopback addresses
+# and its resolver replaced by a marker (lib.ps1: New-EdgeAgentText). Only the plain build
+# can be patched here; an obfuscated master carries the patches from before its
+# obfuscation or the scenarios are skipped.
+$edgeMaster = ''
+if ($plainBuild) {
+    $edgeMaster = Join-Path $work 'master-edge.ps1'
+    [IO.File]::WriteAllText($edgeMaster, (New-EdgeAgentText $agentSource) + "`r`n" + ('Write-Output ("result: " + (' + $entry + '))') + "`r`n", (New-Object 'Text.UTF8Encoding' $true))
+    Write-Host 'ok   the dial-order master is built (the edge list on the loopback peer, the resolver replaced by a marker)'
+} elseif ($EdgeReady) {
+    $edgeMaster = $master
+    Write-Host 'ok   the master was built with the dial-order patches (-EdgeReady)'
+} else {
+    Write-Host '       the dial-order scenarios are skipped: an obfuscated master cannot be patched (build it from New-EdgeAgentText and pass -EdgeReady)'
+}
 
 function Run-Scenario([string]$scenario) {
     $wd = Join-Path $work $scenario
@@ -136,6 +165,52 @@ function Run-Handover {
     }
 }
 
+# The dial order through the built agent (the dial-order master). W_URL names a NAME no
+# resolver knows, and tests/dialpeer.py plays a content network's edge on the five loopback
+# addresses of the agent's list - in the `exit` scenario the first of them takes the dial
+# and then plays the panel (one Exit command); in `refuse` every address refuses. Returns
+# the agent's output, its exit code, the peer's port and event log, and the resolver
+# marker's lines (empty: the resolver was never asked).
+function Run-EdgeScenario([string]$scenario) {
+    $wd = Join-Path $work ('edge-' + $scenario)
+    $null = New-Item -ItemType Directory -Force $wd
+    $report = Join-Path $wd 'report.jsonl'
+    $peer = Start-LoopbackPeer (Join-Path $PSScriptRoot 'dialpeer.py') $report @($scenario, $report) 30 "[edge-$scenario] "
+    $marker = Get-DialAskMarker
+    Remove-Item $marker -ErrorAction SilentlyContinue
+    Write-Host "       dialpeer.py listens on port $($peer.port)"
+    $env:W_URL = "ws://panel.test:$($peer.port)/"
+    $out = ''
+    $code = -1
+    $ErrorActionPreference = 'Continue'
+    try {
+        for ($try = 0; $try -lt 3; $try++) {
+            $out = (& $psExe -NoProfile -ExecutionPolicy Bypass -File $edgeMaster 2>&1 | Out-String)
+            $code = $LASTEXITCODE
+            if ($out.Length -gt 0 -or $code -eq 0) { break }
+        }
+    } finally {
+        Remove-Item Env:W_URL -ErrorAction SilentlyContinue
+        $ErrorActionPreference = 'Stop'
+    }
+    # the peer logs a connection's end when it sees the socket go: a moment after the process
+    Start-Sleep -Milliseconds 700
+    $events = @()
+    if ([IO.File]::Exists($report)) {
+        foreach ($l in [IO.File]::ReadAllLines($report)) { if ($l.Trim() -ne '') { $events += ($l | ConvertFrom-Json) } }
+    }
+    $asked = @()
+    if ([IO.File]::Exists($marker)) {
+        foreach ($l in [IO.File]::ReadAllLines($marker)) { if ($l.Trim() -ne '') { $asked += $l.Trim() } }
+    }
+    Stop-LoopbackPeer $peer
+    Remove-Item $marker -ErrorAction SilentlyContinue
+    foreach ($e in $events) { Write-Host ('       ' + ($e | ConvertTo-Json -Compress)) }
+    foreach ($l in $asked) { Write-Host ('       the resolver was asked: ' + $l) }
+    return @{ out = $out.Trim(); code = $code; events = $events; asked = $asked; port = $peer.port }
+}
+function Get-EdgeDialOrder($r) { return (@($r.events | Where-Object { $_.event -eq 'connect' } | ForEach-Object { $_.addr }) -join ',') }
+
 try {
     $r = Run-Scenario 'commands'
     Assert-Eq $r.rep.connections 2 "[commands] exactly one re-dial after the server closed the socket"
@@ -147,6 +222,24 @@ try {
     Assert-Eq $r.rep.connections 1 '[refuse] a refused first dial is final: no second dial'
     Assert-Eq $r.out 'result: fail' "[refuse] the agent ends with 'result: fail'"
     Run-Handover
+    if ($edgeMaster -ne '') {
+        # ── the dial order: a NAME is dialled through the edge addresses first ──
+        $r = Run-EdgeScenario 'exit'
+        Assert-Eq (Get-EdgeDialOrder $r) '127.0.0.1' '[edge-accept] one dial: the first edge address took it'
+        $req = @($r.events | Where-Object { $_.event -eq 'request' })
+        Assert-True ($req.Count -eq 1 -and $req[0].first -eq 'GET / HTTP/1.1' -and $req[0].host -eq ('panel.test:' + $r.port) -and $req[0].upgrade -eq 'websocket') ('[edge-accept] the dial carried the name as Host and the path: ' + $req[0].first + ' Host ' + $req[0].host)
+        Assert-Eq (@($r.events | Where-Object { $_.event -eq 'answer' -and $_.status -eq 101 }).Count) 1 '[edge-accept] the upgrade was answered 101'
+        Assert-Eq (@($r.events | Where-Object { $_.event -eq 'exit-ack' }).Count) 1 '[edge-accept] the Exit was acknowledged'
+        Assert-Eq $r.out '' '[edge-accept] the process ended inside the agent (Exit acknowledged - no output line)'
+        Assert-Eq $r.code 0 '[edge-accept] exit code 0'
+        Assert-Eq ($r.asked -join ',') '' '[edge-accept] the resolver was never asked'
+        $r = Run-EdgeScenario 'refuse'
+        Assert-Eq (Get-EdgeDialOrder $r) '127.0.0.1,127.0.0.2,127.0.0.3,127.0.0.4,127.0.0.5' '[edge-refused] every address was dialled, in order, once'
+        Assert-Eq (@($r.events | Where-Object { $_.event -eq 'request' -and $_.host -ne ('panel.test:' + $r.port) }).Count) 0 '[edge-refused] every request the peer could read named the listener'
+        Assert-Eq ($r.asked -join ',') 'panel.test|True,panel.test|False' '[edge-refused] the resolver was asked for the name (AAAA, then A) and answered nothing'
+        Assert-Eq (@($r.events | Where-Object { $_.addr -eq '127.0.0.9' }).Count) 0 '[edge-refused] the listener address was never dialled'
+        Assert-Eq $r.out 'result: fail' "[edge-refused] the agent ends with 'result: fail'"
+    }
 } finally {
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 }

@@ -31,13 +31,22 @@ does not.
   accepted as the listener: sinkholing the listener's name or IP to any endpoint that
   completes a TLS 1.3 handshake with ChaCha20-Poly1305 captures the upgrade — and with it the
   whole identity header block — without the server's key.
-- **Name resolution never touches the OS resolver**: before a named listener can be dialed, the
-  process opens its own TLS connections to public DoH resolvers and sends
-  `POST /dns-query` (`Content-Type: application/dns-message`,
-  `Accept: application/dns-message`) to `one.one.one.one` (1.1.1.1, 1.0.0.1) and then
-  `dns.google` (8.8.8.8, 8.8.4.4) — by IP literal, over 443. **A `powershell.exe` connecting
-  straight to 1.1.1.1 or 8.8.8.8 on 443** is rare and cheap to alert on; the DoH lookup
-  repeats only once per process (the answer is remembered).
+- **A dial by name starts without any lookup, and name resolution never touches the OS
+  resolver**: a named listener is first dialed through five Cloudflare edge addresses
+  (172.66.147.243, 104.16.6.189, 162.159.137.1, 188.114.96.1, 108.162.192.1, over 443, in
+  that order) — each dial a TLS ClientHello whose SNI is the listener's name, then the upgrade
+  request with that name as `Host`. An edge that serves the name answers the upgrade; one that
+  does not aborts the handshake. **A `powershell.exe` opening five TLS connections in a row to
+  Cloudflare anycast addresses, seconds apart, every one with the same SNI and none followed
+  by WebSocket traffic**, is the refusal pattern: the listener is not on that network. One
+  such connection that turns into a long-lived WebSocket is a Cloudflare-fronted listener
+  reached without any DNS. **Only when every address refused** does the process open its own
+  TLS connections to public DoH resolvers and send `POST /dns-query`
+  (`Content-Type: application/dns-message`, `Accept: application/dns-message`) to
+  `one.one.one.one` (1.1.1.1, 1.0.0.1) and then `dns.google` (8.8.8.8, 8.8.4.4) — by IP
+  literal, over 443. **A `powershell.exe` connecting straight to 1.1.1.1 or 8.8.8.8 on 443**
+  is rare and cheap to alert on; it does not happen for a Cloudflare-fronted listener, and
+  otherwise repeats only once per process (the answer is remembered).
 - **No proxy, no PAC, no Winsock**: the sockets are opened on `\Device\Afd\Endpoint` through
   `NtCreateFile`. The traffic bypasses system proxy settings and leaves no Winsock/WinHTTP/
   WinINet API or ETW activity — a `powershell.exe` with established TCP connections and no
@@ -49,7 +58,8 @@ does not.
   13-byte GetScreenshot request answered by a reply of 8 bytes (nothing changed) or of
   hundreds of kilobytes carrying one or more JPEGs (`FF D8 FF … FF D9`) at a steady cadence.
 - **Leg**: a `ws://` listener exposes everything above in clear text; a `wss://` listener
-  hides the frames but not the TLS fingerprint, the DoH lookups or the connection shape.
+  hides the frames but not the TLS fingerprint, the dial by address, the DoH lookups (when
+  there are any) or the connection shape.
 
 A Suricata rule keyed on the upgrade (`http.header; content:"X-Client-Features"`, paired with
 `X-Client-Id: 3`) covers the `ws://` leg and any terminated `wss://` leg of the whole agent

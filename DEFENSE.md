@@ -37,8 +37,9 @@ does not.
   that order) — each dial a TLS ClientHello whose SNI is the listener's name, then the upgrade
   request with that name as `Host`. An edge that serves the name answers the upgrade; one that
   does not aborts the handshake. **A `powershell.exe` opening five TLS connections in a row to
-  Cloudflare anycast addresses, seconds apart, every one with the same SNI and none followed
-  by WebSocket traffic**, is the refusal pattern: the listener is not on that network. One
+  Cloudflare anycast addresses, a second or two apart, every one with the same SNI and none
+  followed by WebSocket traffic**, is the refusal pattern: the listener is not on that
+  network. One
   such connection that turns into a long-lived WebSocket is a Cloudflare-fronted listener
   reached without any DNS. **Only when every address refused** does the process open its own
   TLS connections to public DoH resolvers and send `POST /dns-query`

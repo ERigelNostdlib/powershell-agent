@@ -179,44 +179,107 @@ Assert-Eq (FLim $r) '00000000000000000000000000000000000000000000000000000000000
 F-Sub (Lims '0000000000000000000000000000000000000000000000000000000000000001') (Lims '0000000000000000000000000000000000000000000000000000000000000002') $r
 Assert-Eq (FLim $r) 'ffffffff00000001000000000000000000000000fffffffffffffffffffffffe' 'F-Sub borrows p (1 - 2 = p - 1)'
 
+# ── F-Add / F-Sub against a loop-based reference, in every aliasing ──
+# The reference is the same two operations written over F-AddArr / F-SubArr / F-Cmp - the
+# helpers F-Mul's own tail rests on - so it shares nothing with the unrolled pair. The
+# destination is tried as a fresh array, as the first operand and as the second: the two
+# functions promise to read each limb before they write it.
+$refTmp = New-F
+function Ref-Add($a, $b, $r) {
+    F-Copy $a $refTmp
+    $c = F-AddArr $refTmp $b
+    if ($c -ne 0 -or (F-Cmp $refTmp $fP)) { $null = F-SubArr $refTmp $fP }
+    F-Copy $refTmp $r
+}
+function Ref-Sub($a, $b, $r) {
+    F-Copy $a $refTmp
+    $br = F-SubArr $refTmp $b
+    if ($br -ne 0) { $null = F-AddArr $refTmp $fP }
+    F-Copy $refTmp $r
+}
+function Same-F($a, $b) { for ($i = 0; $i -lt 8; $i++) { if ($a[$i] -ne $b[$i]) { return $false } }; return $true }
+function Snap-P($P) { return ,@((F-Clone $P[0]), (F-Clone $P[1]), (F-Clone $P[2])) }
+function Same-P($A, $B) { for ($c = 0; $c -lt 3; $c++) { if (-not (Same-F $A[$c] $B[$c])) { return $false } }; return $true }
+$pairs = @()
+for ($pi = 0; $pi -lt 1200; $pi++) {
+    $x = F-FromBE (Rand-Bytes 32) 0
+    $y = F-FromBE (Rand-Bytes 32) 0
+    $pairs += ,@($x, $y)
+}
+# at the carries: the modulus and its neighbours, zero, and limbs full enough to make K's
+# carry (or borrow) ripple through the whole number
+foreach ($line in @(
+    '0000000000000000000000000000000000000000000000000000000000000000 0000000000000000000000000000000000000000000000000000000000000000',
+    '0000000000000000000000000000000000000000000000000000000000000000 0000000000000000000000000000000000000000000000000000000000000001',
+    '0000000000000000000000000000000000000000000000000000000000000001 0000000000000000000000000000000000000000000000000000000000000001',
+    'FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFE 0000000000000000000000000000000000000000000000000000000000000001',
+    'FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFE 0000000000000000000000000000000000000000000000000000000000000002',
+    'FFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFD FFFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFE',
+    '00000000FFFFFFFFFFFFFFFF0000000000000000000000000000000000000000 0000000000000000000000000000000100000000000000000000000000000000',
+    '00000000FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF000000000000000000000001 0000000000000000000000000000000000000000000000000000000000000001',
+    'FFFFFFFEFFFFFFFFFFFFFFFF0000000000000000000000000000000000000001 0000000000000000000000000000000000000000000000000000000000000001',
+    'FFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF 0000000000000000000000000000000000000000000000000000000000000001')) {
+    $p2 = $line.Split(' ')
+    $pairs += ,@((Lims $p2[0]), (Lims $p2[1]))
+    $pairs += ,@((Lims $p2[1]), (Lims $p2[0]))
+}
+$bad = 0
+foreach ($pr in $pairs) {
+    $x = $pr[0]; $y = $pr[1]
+    $got = New-F; $want = New-F
+    F-Add $x $y $got; Ref-Add $x $y $want
+    if (-not (Same-F $got $want)) { $bad++ }
+    F-Sub $x $y $got; Ref-Sub $x $y $want
+    if (-not (Same-F $got $want)) { $bad++ }
+    $got = F-Clone $x; Ref-Add $x $y $want; F-Add $got $y $got
+    if (-not (Same-F $got $want)) { $bad++ }
+    $got = F-Clone $x; Ref-Sub $x $y $want; F-Sub $got $y $got
+    if (-not (Same-F $got $want)) { $bad++ }
+    $got = F-Clone $y; Ref-Add $x $y $want; F-Add $x $got $got
+    if (-not (Same-F $got $want)) { $bad++ }
+    $got = F-Clone $y; Ref-Sub $x $y $want; F-Sub $x $got $got
+    if (-not (Same-F $got $want)) { $bad++ }
+}
+Assert-Eq $bad 0 ('F-Add / F-Sub: a fresh destination, the destination as the first operand and as the second, over ' + $pairs.Count + ' pairs (random, and at the carries) agree with the loop-based reference')
+
 # ── secp256r1 group (reference values from a plain-Python EC) ──
 $G = @($eGx, $eGy, (New-F))
 $G[2][0] = [uint32]1
 $pub = New-Object 'byte[]' 65
 $two = Lims '0000000000000000000000000000000000000000000000000000000000000002'
 $R = Ec-Mul $two $G
-Ec-Affine $R[0] $pub 0
+Ec-Affine $R $pub 0
 Assert-Hex $pub ('04' + '7CF27B188D034F7E8A52380304B51AC3C08969E277F21B35A60B48FC47669978' + '07775510DB8ED040293D9AC69F7430DBBA7DADE63CE982299E04B79D227873D1').ToLower() '2G (Jacobian doubling + affine)'
 $k1 = Lims 'DEADBEEFCAFEBABE0123456789ABCDEF00112233445566778899AABBCCDDEEFF'
 $R = Ec-Mul $k1 $G
-Ec-Affine $R[0] $pub 0
-Assert-Hex $pub ('04' + '43632A255A62C143642DC3889DEF4C5BBE5AE86C28BE31B8A6294880D2BB8274' + 'D1BDDCE7B77F255047910B199CF4A0F67120CB14206603AAECA86025A917723C').ToLower() 'k*G, k = deadbeef... (ladder)'
+Ec-Affine $R $pub 0
+Assert-Hex $pub ('04' + '43632A255A62C143642DC3889DEF4C5BBE5AE86C28BE31B8A6294880D2BB8274' + 'D1BDDCE7B77F255047910B199CF4A0F67120CB14206603AAECA86025A917723C').ToLower() 'k*G, k = deadbeef... (sliding windows)'
 $nm1 = New-F
 F-Copy $eN $nm1
 $null = F-SubArr $nm1 ([uint32[]]@(1, 0, 0, 0, 0, 0, 0, 0))
 $R = Ec-Mul $nm1 $G
-Ec-Affine $R[0] $pub 0
+Ec-Affine $R $pub 0
 Assert-Hex $pub ('04' + '6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296' + 'B01CBD1C01E58065711814B583F061E9D431CCA994CEA1313449BF97C840AE0A').ToLower() '(n-1)*G = -G'
 $nb = New-F; F-Copy $eN $nb; $null = F-SubArr $nb ([uint32[]]@(2, 0, 0, 0, 0, 0, 0, 0))
-$pb2 = New-Object 'byte[]' 65; $null = Ec-Affine ((Ec-Mul $nb $G)[0]) $pb2 0
-Assert-Hex $pb2 ('04' + '7CF27B188D034F7E8A52380304B51AC3C08969E277F21B35A60B48FC47669978' + 'F888AAEE24712FC0D6C26539608BCF244582521AC3167DD661FB4862DD878C2E').ToLower() '(n-2)*G = -2G (ladder passes through infinity)'
+$pb2 = New-Object 'byte[]' 65; $R = Ec-Mul $nb $G; Ec-Affine $R $pb2 0
+Assert-Hex $pb2 ('04' + '7CF27B188D034F7E8A52380304B51AC3C08969E277F21B35A60B48FC47669978' + 'F888AAEE24712FC0D6C26539608BCF244582521AC3167DD661FB4862DD878C2E').ToLower() '(n-2)*G = -2G'
 $nb = New-F; F-Copy $eN $nb; $null = F-SubArr $nb ([uint32[]]@(3, 0, 0, 0, 0, 0, 0, 0))
-$pb2 = New-Object 'byte[]' 65; $null = Ec-Affine ((Ec-Mul $nb $G)[0]) $pb2 0
+$pb2 = New-Object 'byte[]' 65; $R = Ec-Mul $nb $G; Ec-Affine $R $pb2 0
 Assert-Hex $pb2 ('04' + '5ECBE4D1A6330A44C8F7EF951D4BF165E6C6B721EFADA985FB41661BC6E7FD6C' + '78CB9BF2B6670082C8B4F931E59B5D1327D54FCAC7B047C265864ED85D82AFCD').ToLower() '(n-3)*G'
 $nb = New-F; F-Copy $eN $nb; $null = F-SubArr $nb ([uint32[]]@(5, 0, 0, 0, 0, 0, 0, 0))
-$pb2 = New-Object 'byte[]' 65; $null = Ec-Affine ((Ec-Mul $nb $G)[0]) $pb2 0
+$pb2 = New-Object 'byte[]' 65; $R = Ec-Mul $nb $G; Ec-Affine $R $pb2 0
 Assert-Hex $pb2 ('04' + '51590B7A515140D2D784C85608668FDFEF8C82FD1F5BE52421554A0DC3D033ED' + '1F3E82566FB58D83751E40C9407586D9F2FED1002B27F7772E2F44BB025E925B').ToLower() '(n-5)*G'
 $small = Lims '0000000000000000000000000000000000000000000000000000000000000005'
 $R = Ec-Mul $small $G
-Ec-Affine $R[0] $pub 0
+Ec-Affine $R $pub 0
 Assert-Eq $pub[0] 4 '5*G has the uncompressed prefix'
 $da = Lims '18a24d1c1c2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c'
 $db = Lims '2b7e151628aed2a6abf7158809cf4f3c6a1f0d2e3b4c5a6978869507e1c2d3a'
 $A = Ec-Mul $da $G
 $B = Ec-Mul $db $G
 $pubA = New-Object 'byte[]' 65; $pubB = New-Object 'byte[]' 65
-Ec-Affine $A[0] $pubA 0
-Ec-Affine $B[0] $pubB 0
+Ec-Affine $A $pubA 0
+Ec-Affine $B $pubB 0
 Assert-Hex $pubA ('04' + '3A45BACE0223F90CD15C8DA5562A47E31FB4D1995B13435366BF5B6C6F5A8784' + '137D0EF940086DEFF2AB122B19373B26799D058AA7FF12C1374203E4140BB5C5').ToLower() 'dA*G'
 $secA = New-Object 'byte[]' 32; $secB = New-Object 'byte[]' 32
 $null = Ec-Shared $da $pubB 0 $secA 0
@@ -231,12 +294,278 @@ Assert-Eq (Ec-Shared $da $pubA 0 $secB 0) $false 'Ec-Shared rejects a compressed
 $kp = Ec-GenKey
 Assert-Eq $kp[1].Length 65 'Ec-GenKey: 65-byte public key'
 $one = Lims '0000000000000000000000000000000000000000000000000000000000000001'
-$Chk = Ec-Mul $one (Ec-FromPublic $kp[1] 0)
+$pubIn = Ec-FromPublic $kp[1] 0
+$Chk = Ec-Mul $one $pubIn
 $chkPub = New-Object 'byte[]' 65
-Ec-Affine $Chk[0] $chkPub 0
+Ec-Affine $Chk $chkPub 0
 Assert-Hex $chkPub (Bytes2Hex $kp[1]) 'Ec-GenKey: the public key decodes back to a curve point'
 $rb = Rand-Bytes 64
 Assert-Eq ($rb.Length -and ($rb[0] -ne $rb[32] -or $rb[1] -ne $rb[33])) $true 'Rand-Bytes fills the buffer'
+
+# ── the multiplication on its own: the scalar modulo n, the point at infinity ──
+$R = Ec-Mul $eN $G
+Assert-Eq (F-IsZero $R[2]) $true 'n*G is the point at infinity (Z = 0)'
+$zero = New-F
+$R = Ec-Mul $zero $G
+Assert-Eq (F-IsZero $R[2]) $true '0*G is the point at infinity (Z = 0)'
+$np1 = F-Clone $eN
+$null = F-AddArr $np1 ([uint32[]]@(1, 0, 0, 0, 0, 0, 0, 0))
+$np1Keep = F-Clone $np1
+$R = Ec-Mul $np1 $G
+Ec-Affine $R $pb2 0
+Assert-Hex $pb2 ('04' + '6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296' + '4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5').ToLower() '(n+1)*G = G: the scalar is taken modulo n'
+Assert-Eq (Same-F $np1 $np1Keep) $true '...and the array the caller passed is left as it was'
+$np2 = F-Clone $eN
+$null = F-AddArr $np2 ([uint32[]]@(2, 0, 0, 0, 0, 0, 0, 0))
+$R = Ec-Mul $np2 $G
+Ec-Affine $R $pb2 0
+Assert-Hex $pb2 ('04' + '7CF27B188D034F7E8A52380304B51AC3C08969E277F21B35A60B48FC47669978' + '07775510DB8ED040293D9AC69F7430DBBA7DADE63CE982299E04B79D227873D1').ToLower() '(n+2)*G = 2G'
+# the largest scalar there is: 2^256 - 1, which is 2^256 - n - 1 below the order twice over
+$R = Ec-Mul ([uint32[]]@(4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295, 4294967295)) $G
+Ec-Affine $R $pb2 0
+Assert-Hex $pb2 ('04' + 'F72CBD240E26C0D21B1023179586EB532C6102C49C3677CC1A3D132B9DB9D31A' + '43E4CA77E2A36621DC0DBD91BFE7A5D223250EF0CDCA831EE453D93FA83408A7').ToLower() '(2^256-1)*G: the scalar is taken modulo n'
+
+# ── k*G over scalars that exercise every window shape ──
+# Reference values from a plain-Python EC: each width at the top of the scalar, windows
+# back to back and across runs of zeros, across a limb boundary, a set bit every other
+# position (the most windows there can be), the neighbourhood of 2^255, just below the
+# group order, and fixed random ones.
+$bad = 0; $vec = 0
+foreach ($line in @(
+    '0000000000000000000000000000000000000000000000000000000000000003 5ECBE4D1A6330A44C8F7EF951D4BF165E6C6B721EFADA985FB41661BC6E7FD6C 8734640C4998FF7E374B06CE1A64A2ECD82AB036384FB83D9A79B127A27D5032',
+    '0000000000000000000000000000000000000000000000000000000000000005 51590B7A515140D2D784C85608668FDFEF8C82FD1F5BE52421554A0DC3D033ED E0C17DA8904A727D8AE1BF36BF8A79260D012F00D4D80888D1D0BB44FDA16DA4',
+    '0000000000000000000000000000000000000000000000000000000000000007 8E533B6FA0BF7B4625BB30667C01FB607EF9F8B8A80FEF5B300628703187B2A3 73EB1DBDE03318366D069F83A6F5900053C73633CB041B21C55E1A86C1F400B4',
+    '000000000000000000000000000000000000000000000000000000000000000F F0454DC6971ABAE7ADFB378999888265AE03AF92DE3A0EF163668C63E59B9D5F B5B93EE3592E2D1F4E6594E51F9643E62A3B21CE75B5FA3F47E59CDE0D034F36',
+    '0000000000000000000000000000000000000000000000000000000000000010 76A94D138A6B41858B821C629836315FCD28392EFF6CA038A5EB4787E1277C6E A985FE61341F260E6CB0A1B5E11E87208599A0040FC78BAA0E9DDD724B8C5110',
+    '0000000000000000000000000000000000000000000000000000000000000011 47776904C0F1CC3A9C0984B66F75301A5FA68678F0D64AF8BA1ABCE34738A73E AA005EE6B5B957286231856577648E8381B2804428D5733F32F787FF71F1FCDC',
+    '0000000000000000000000000000000000000000000000000000000000000013 CB6D2861102C0C25CE39B7C17108C507782C452257884895C1FC7B74AB03ED83 58D7614B24D9EF515C35E7100D6D6CE4A496716E30FA3E03E39150752BCECDAA',
+    '0000000000000000000000000000000000000000000000000000000000000055 84D067191CAFFC0E3FBEA9CF65BDD242A942F1F95DAB91751F97FEA1C9F64E8B D8C9D818F5B6EA38C68BFD91CAF3F8B361304A7C351EF683C46FBCD4B30900D9',
+    '00000000000000000000000000000000000000000000000000000000000000F0 99299BAA8B91BCF5076CBF03F2482B08576B2B057CD50E962767456E87E030EF 5CC2E3D3333F8E18BF338101A6CEAA7957C12C499F4008444D8E6B7DD8D9AA9A',
+    '00000000000000000000000000000000000000000000000000000000000000F1 559A141238DD6A51CE41C8A692430AF4B81D78A04B90290AFB173B97EEB6BAD1 CAA72FD43D0D3092D6E08724E3843AF19ABC985351A20B3F055CD7B495BC96B0',
+    '000000000000000000000000000000000000000000000000000000000000FFFF F249104D0E6F8F29E6016277780CDA84DC84B83BC3D899DFB736CA0831FBE8CF B57E12FCDB031F59CAB81B1C6B1E1C07E4512E52CE832F1A0CEDEFFF8B4340E9',
+    '0000000000000000000000000000000000000000000000000000000000010001 1A32B7207DFACE203FDEE0CE2A4C7E1D33D4003D227B23A5404751A0106A9BB7 5B09ABF820D0206B43E965BFC80EAED843F80E06C545A705F400133A6C55BCE4',
+    '00000000000000000000000000000000F0F0F0F0F0F0F0F0F0F0F0F0F0F0F0F0 68ED2FBF02D9AF19F5C20932C37EE2E83401249D4B7B1CCB7CFFD3D760D1867A 3AEA0215234B5DFD60484330C15658EC7105247C76E890134F4E981CD891EDCD',
+    '0000000000000000000000000000000000000000000000000000000100000001 E35798220CEDC02A608548C24AA7358F830895E4FCCC3AC216FC51FF8101E6E4 700F948E1F433A2DF3E4B396768A3299F0570BEDC523E6EFAAD2B99852C392C3',
+    '00000000000000000000000000000000000000000000000000000001FFFFFFFF 5A9207A6FE12403EA7F472220DE90CF631880EE5384DA9001AA947EA5E9F3DA7 4A352D1B24F06E4B0146789AAF4FF2CB46FBDB530E82E9ADC92FE33126748F8E',
+    '7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF C1D17269E46E387ACBE299EC2CC9CC2DADA3F05E4CF412F2AD946B700AA2613A EDB7744F370C13A4F49957D54FF798119D111F69129C24DB5F5FB84162909DBB',
+    '8000000000000000000000000000000000000000000000000000000000000001 F808033C1C060C40DB4B76F8C62DC8F16AA316952DA3D54CFAC436F9F815161A 4CF4E7923C8FCC355EBBAEDDAF2661D1A83CBF836A675A3FE979CC8646A8BF72',
+    'F000000000000000000000000000000000000000000000000000000000000001 D7F0A34CE916C18219056EF7695E1660281910559FE81775B620F81D76B31EC6 61EFB86FD50F58CFF94064F1A706429C99283C4050D4226F824E6F7DBDB1C956',
+    'F555555555555555555555555555555555555555555555555555555555555555 550BAE60DBD34A62CF0FE58663F35BBB07E5F71F1341D5589EE5F091FE4B63A9 62BDAB454DBB5B8B31B18FEB29D3991112C8E83020DEC1D5886C1A5E5A5F9A85',
+    'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA 38014C603C89DA9712426320EE53A94C795DDA3B90BB5B0791AE8F5DB486B7DB 25E3AA368EDE37B96566F66590F89EA2AC834BCD61541B90738CBC8294706C96',
+    '5555555555555555555555555555555555555555555555555555555555555555 57E977F6DB7E33C3FE7ACF2842ED987009CAF56D458682FCA447B7D3D762AB34 C5AB3770BA573BDFF5414065640FFB5B346DFA84DEC4DB4D68E5F59CC471C2EC',
+    'FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632550 6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296 B01CBD1C01E58065711814B583F061E9D431CCA994CEA1313449BF97C840AE0A',
+    'FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC63254F 7CF27B188D034F7E8A52380304B51AC3C08969E277F21B35A60B48FC47669978 F888AAEE24712FC0D6C26539608BCF244582521AC3167DD661FB4862DD878C2E',
+    'FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632540 47776904C0F1CC3A9C0984B66F75301A5FA68678F0D64AF8BA1ABCE34738A73E 55FFA1184A46A8D89DCE7A9A889B717C7E4D7FBCD72A8CC0CD0878008E0E0323',
+    'FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632452 F44B39759A2E6DB723A6F90249972DFD08E95380F1FCA470EACD1D03E5EDF214 4105032FDDC35F9B0F5F24B1156C00F95DEE90367E085B56BC95726E85FD2121',
+    'FFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC622552 F249104D0E6F8F29E6016277780CDA84DC84B83BC3D899DFB736CA0831FBE8CF 4A81ED0224FCE0A73547E4E394E1E3F81BAED1AE317CD0E5F312100074BCBF16',
+    'CFBF22AE6300E8365A32B44E2707161494D566F01134F1B19A439881D09CBB52 725B2A372AFEC38381F2FF7DAC8A339B6D795C4474C664E1D1DE2EE636ADF0A0 760D6D17E8A0BA55206D1FF000A5E96A06CDEECFAC236376BE241F40FF944FDF',
+    '7183D120E6F307A2C9A629A3BCFCDF646FF39440D3A1D9A1BD7650F540724E73 DCC8DCDE2D7008421FDE3F8F71930DFD8B914AFB6A967266BEAE3C675A8FA311 572B2F3946615D7FF6813AD5D9683BE21EC0E551484F51E664302974FC235406',
+    '1B89495CA2D2B11C24A097385FE4B8D668C22A25FDDF4F916E35AE748B9B6503 7787F6C66C71AEF089C4F64E98B17DCD517673B24D38DD33BAE0F5B7D93AE654 35DA64F29A6452C73786F32CAF823461AC9374ABB3E26C08DCB9515C2F5BB610',
+    '9110CAF3A129E9A9C710C9D41FDBE8EA6AD9E6D7ADF3CBA32B11BA0DA1DAD6EE 1180BD4C04B8328D997BFD3399F8CADD5A2FA080C56C80B03D8FE6C1EBB00D31 47E197A518DBBDACF58000208F2311BCB759C6DCEECBBE63F1711595BAA3B24E',
+    'CE9F9D2A2598F4C9EE7ED52F8FCD4FEEA51BB62F1A73FE2D8C3CF7AA37D36FFD 6602D5498541E43260320D91F6E517DE7D8B624896AA227DFFC3F4227A01791B C9356AD3250A75D41F840FC92A81DB766221E19CDAC22ECBE6854E66FCDC8752',
+    'E520084136700DCC366234F5168255CCFA3D536A46554B5E77ECDA6D5A5BD94D ECEA3C5B763F49DD3DCC50B8F75F96FBCAF7103AEEFA915D341F4D88C4D9D215 4B67067DE41E3CC61757084E1820B1907F73374EF3FF8DD40BB1F32F61A5E834',
+    '3831B41EEE3430AD71400D032AAEAF36755005C2B6E3929D66DBB30BC2452015 DF7BCE767518BC01475D44CE0B5A0EBD1001F6CC8365D6A87F76D61551190AC8 0FAFC09062B44136DF3B3FD7193D1E018CB4753E7FFC0A28A7C95F0A8E075B8E',
+    '57C996E3179569BFF431035AB2E5513336D8C58AEEBCCE73EEF853C8786DC14C B27295A3FE756B0FEA5A2A6FC02E247CA4E3F93ADD21DF5E405BEC21CCDEE912 0A5134792C92AED78731E95977CBB1CF3AF4614B18911F7BD8A0956B0F322506')) {
+    $p3 = $line.Split(' ')
+    $vec++
+    $R = Ec-Mul (Lims $p3[0]) $G
+    Ec-Affine $R $pub 0
+    if ((Bytes2Hex $pub) -ne ('04' + $p3[1] + $p3[2]).ToLower()) { $bad++; Write-Host ("FAIL k*G, k = {0}: got {1}" -f $p3[0], (Bytes2Hex $pub)) }
+}
+Assert-Eq $bad 0 ('k*G over ' + $vec + ' reference scalars (every window shape)')
+
+# ── the reference: a Montgomery ladder with a masked conditional swap ──
+# on its own loop-based add / subtract (Ref-Add / Ref-Sub above). It shares nothing with
+# Ec-Mul, Ec-Double and Ec-Add but F-Mul, so its agreement pins the windows and the
+# unrolled add / subtract together, and the reference values above pin F-Mul.
+$refC0 = [uint32[]]@(60611247, 205927741, 1491624315, 1125713234, 0, 0, 4294967295, 0)
+function Ref-Cswap($A, $B, [uint32]$msk) {
+    for ($c = 0; $c -lt 3; $c++) {
+        $x = $A[$c]; $y = $B[$c]
+        for ($i = 0; $i -lt 8; $i++) {
+            $t = $msk -band ($x[$i] -bxor $y[$i])
+            $x[$i] = $x[$i] -bxor $t
+            $y[$i] = $y[$i] -bxor $t
+        }
+    }
+}
+function Ref-Double($P) {
+    $X = $P[0]; $Y = $P[1]; $Z = $P[2]
+    $delta = New-F; F-Sqr $Z $delta
+    $gamma = New-F; F-Sqr $Y $gamma
+    $beta = New-F; F-Mul $X $gamma $beta
+    $t1 = New-F; Ref-Sub $X $delta $t1
+    $t2 = New-F; Ref-Add $X $delta $t2
+    $alpha = New-F; F-Mul $t1 $t2 $alpha
+    Ref-Add $alpha $alpha $t1
+    Ref-Add $t1 $alpha $alpha
+    $beta4 = New-F; Ref-Add $beta $beta $beta4; Ref-Add $beta4 $beta4 $beta4
+    $beta8 = New-F; Ref-Add $beta4 $beta4 $beta8
+    $X3 = New-F; F-Sqr $alpha $X3; Ref-Sub $X3 $beta8 $X3
+    $Z3 = New-F; Ref-Add $Y $Z $Z3; F-Sqr $Z3 $Z3; Ref-Sub $Z3 $gamma $Z3; Ref-Sub $Z3 $delta $Z3
+    $t1 = New-F; Ref-Sub $beta4 $X3 $t1
+    $t3 = New-F; F-Mul $alpha $t1 $t3
+    $t2 = New-F; F-Sqr $gamma $t2; Ref-Add $t2 $t2 $t2; Ref-Add $t2 $t2 $t2; Ref-Add $t2 $t2 $t2
+    $Y3 = New-F; Ref-Sub $t3 $t2 $Y3
+    return ,@($X3, $Y3, $Z3)
+}
+function Ref-AddPt($P, $Q) {
+    $X1 = $P[0]; $Y1 = $P[1]; $Z1 = $P[2]
+    $X2 = $Q[0]; $Y2 = $Q[1]; $Z2 = $Q[2]
+    $Z1Z1 = New-F; F-Sqr $Z1 $Z1Z1
+    $Z2Z2 = New-F; F-Sqr $Z2 $Z2Z2
+    $U1 = New-F; F-Mul $X1 $Z2Z2 $U1
+    $U2 = New-F; F-Mul $X2 $Z1Z1 $U2
+    $S1 = New-F; F-Mul $Y1 $Z2 $S1; F-Mul $S1 $Z2Z2 $S1
+    $S2 = New-F; F-Mul $Y2 $Z1 $S2; F-Mul $S2 $Z1Z1 $S2
+    $H = New-F; Ref-Sub $U2 $U1 $H
+    $t = New-F; Ref-Add $H $H $t
+    $I = New-F; F-Sqr $t $I
+    $J = New-F; F-Mul $H $I $J
+    $t = New-F; Ref-Sub $S2 $S1 $t
+    $r = New-F; Ref-Add $t $t $r
+    $V = New-F; F-Mul $U1 $I $V
+    $X3 = New-F; F-Sqr $r $X3
+    $t = New-F; Ref-Add $V $V $t; Ref-Add $t $J $t
+    Ref-Sub $X3 $t $X3
+    $Z3 = New-F; Ref-Add $Z1 $Z2 $Z3; F-Sqr $Z3 $Z3; Ref-Sub $Z3 $Z1Z1 $Z3; Ref-Sub $Z3 $Z2Z2 $Z3; F-Mul $Z3 $H $Z3
+    $Y3 = New-F; Ref-Sub $V $X3 $Y3; F-Mul $r $Y3 $Y3
+    $t = New-F; F-Mul $S1 $J $t; Ref-Add $t $t $t
+    Ref-Sub $Y3 $t $Y3
+    return ,@($X3, $Y3, $Z3)
+}
+# k any 8-limb value: the ladder starts at (P, 2P) - the implicit leading 1 of a 256-bit
+# scalar - so what it computes is ((2^256 + k) mod n) * P.
+function Ref-Ladder([uint32[]]$k, $P) {
+    $R0 = @((F-Clone $P[0]), (F-Clone $P[1]), (F-Clone $P[2]))
+    $R1 = Ref-Double $R0
+    for ($li = 7; $li -ge 0; $li--) {
+        $w = [uint64]$k[$li]
+        for ($bi = 31; $bi -ge 0; $bi--) {
+            $pw = $pow2[$bi]
+            $q = $w % $pw
+            $msk = [uint32]0
+            if (((($w - $q) / $pw) % 2) -ne 0) { $msk = [uint32]4294967295 }
+            Ref-Cswap $R0 $R1 $msk
+            $t = Ref-AddPt $R0 $R1
+            $R0 = Ref-Double $R0
+            $R1 = $t
+            Ref-Cswap $R0 $R1 $msk
+        }
+    }
+    return ,@($R0, $R1)
+}
+# d*P for 1 <= d < n: an exact d rides the ladder as k = (d - c0) mod n with
+# c0 = 2^256 mod n. d in {n-2, n-1} would pass through the point at infinity on the way,
+# which the addition cannot handle, so it goes in three lower and 3P is added back.
+function Ref-Mul([uint32[]]$d, $P) {
+    $one = [uint32[]]@(1, 0, 0, 0, 0, 0, 0, 0)
+    if ((F-Cmp $d $one) -and (F-Cmp $one $d)) { return ,$P }
+    $n3 = F-Clone $eN
+    $null = F-SubArr $n3 ([uint32[]]@(3, 0, 0, 0, 0, 0, 0, 0))
+    $shift = $false
+    if (-not (F-Cmp $n3 $d)) { $d = F-Clone $d; $null = F-SubArr $d ([uint32[]]@(3, 0, 0, 0, 0, 0, 0, 0)); $shift = $true }
+    $k = New-F
+    if (F-Cmp $d $refC0) { F-Copy $d $k; $null = F-SubArr $k $refC0 }
+    else {
+        F-Copy $d $k
+        $null = F-AddArr $k $eN
+        $null = F-SubArr $k $refC0
+    }
+    $r = Ref-Ladder $k $P
+    if ($shift) { $r[0] = Ref-AddPt $r[0] (Ref-AddPt (Ref-Double $P) $P) }
+    return ,$r[0]
+}
+# the point operations against the reference formulas, limb for limb
+$PtA = Ref-Mul $da $G
+$PtB = Ref-Mul $db $G
+$bad = 0
+for ($pi = 0; $pi -lt 40; $pi++) {
+    $D1 = Ec-Double $PtA; $D2 = Ref-Double $PtA
+    if (-not (Same-P $D1 $D2)) { $bad++ }
+    $S1 = Ec-Add $PtA $PtB; $S2 = Ref-AddPt $PtA $PtB
+    if (-not (Same-P $S1 $S2)) { $bad++ }
+    $PtA = $S1
+    $PtB = Ec-Double $PtB
+}
+Assert-Eq $bad 0 'Ec-Double and Ec-Add agree with the reference formulas, limb for limb, over 40 Jacobian pairs'
+# what comes back is the caller's alone: later operations leave it as it was
+$keep = Ec-Mul $da $G
+$keepSnap = Snap-P $keep
+$keepD = Ec-Double $keep
+$keepDSnap = Snap-P $keepD
+$null = Ec-Mul $db $G
+$null = Ec-Add $keep $keepD
+$null = Ec-Double $keepD
+$null = Ec-Double $PtB
+Assert-Eq ((Same-P $keep $keepSnap) -and (Same-P $keepD $keepDSnap)) $true 'a returned point is not disturbed by the operations that follow it'
+# the multiplication against the ladder
+$bad = 0
+$cases = @($k1, $nm1, (Lims '5555555555555555555555555555555555555555555555555555555555555555'))
+for ($pi = 0; $pi -lt 3; $pi++) {
+    $d = F-FromBE (Rand-Bytes 32) 0
+    $d[7] = $d[7] -band [uint32]2147483647
+    $d[0] = $d[0] -bor [uint32]1
+    $cases += ,$d
+}
+$w1 = New-Object 'byte[]' 65; $w2 = New-Object 'byte[]' 65
+foreach ($d in $cases) {
+    $R = Ec-Mul $d $G
+    Ec-Affine $R $w1 0
+    $R = Ref-Mul $d $G
+    Ec-Affine $R $w2 0
+    if ((Bytes2Hex $w1) -ne (Bytes2Hex $w2)) { $bad++; Write-Host ('FAIL k*G against the reference ladder, k = ' + (FLim $d)) }
+}
+Assert-Eq $bad 0 'k*G agrees with the reference ladder over 3 chosen and 3 random scalars'
+
+# ── what one multiplication costs: field multiplications, counted ──
+# F-Mul is a counting wrapper for this check. The walk that gives the expected count is
+# the window rule itself - one doubling per bit below the top, one addition per window,
+# the table of eight; 8 multiplications per doubling (five squarings, three products) and
+# 16 per addition (four and twelve) - so the assertion pins the work the rule implies.
+# Every window accounts for at least four bits of the walk, so no scalar costs more than 64
+# windows: 3168. A doubling and an addition per bit, as a ladder does, would need 6144.
+$agentFmul = ${function:F-Mul}
+function F-Mul([uint32[]]$a, [uint32[]]$b, [uint32[]]$r) { $script:fmulCount = $script:fmulCount + 1; & $agentFmul $a $b $r }
+$most = 0
+foreach ($hex in @('DEADBEEFCAFEBABE0123456789ABCDEF00112233445566778899AABBCCDDEEFF', '5555555555555555555555555555555555555555555555555555555555555555', 'F5555555555555555555555555555555555555555555555555555555555555555', '8000000000000000000000000000000000000000000000000000000000000001', 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+    '8888888888888888888888888888888888888888888888888888888888888888')) {
+    # the bits, top first
+    $bit = New-Object 'int[]' 256
+    for ($i = 0; $i -lt 256; $i++) { $bit[$i] = ([Convert]::ToInt32($hex[($i -shr 2)], 16) -shr (3 - ($i -band 3))) -band 1 }
+    $ix = 0
+    while ($ix -lt 256 -and $bit[$ix] -eq 0) { $ix++ }
+    $dbls = 1; $adds = 7; $live = $false
+    while ($ix -lt 256) {
+        if ($bit[$ix] -eq 0) { $dbls++; $ix++; continue }
+        $win = 4
+        if ($win -gt (256 - $ix)) { $win = (256 - $ix) }
+        while ($bit[($ix + $win - 1)] -eq 0) { $win-- }
+        if ($live) { $dbls += $win; $adds++ }
+        $live = $true
+        $ix += $win
+    }
+    $want = 8 * $dbls + 16 * $adds
+    if ($want -gt $most) { $most = $want }
+    $script:fmulCount = 0
+    $null = Ec-Mul (Lims $hex) $G
+    Assert-Eq $script:fmulCount $want ('k*G costs ' + $want + ' field multiplications for k = 0x' + $hex.Substring(48) + ' (' + $dbls + ' doublings, ' + $adds + ' additions)')
+}
+Set-Item function:F-Mul $agentFmul
+$script:fmulCount = 0
+$r = New-F
+F-Mul $two $two $r
+Assert-Eq ((FLim $r) + '/' + $script:fmulCount) ('0000000000000000000000000000000000000000000000000000000000000004/0') 'the counting wrapper is removed again (2 * 2 = 4, nothing counted)'
+Assert-Eq $most 3168 'the densest of them, a window every four bits, costs 3168 - the most any scalar can (64 windows at most); a ladder would need 6144'
+
+# ── two fresh key pairs agree on their shared secret ──
+$ka = Ec-GenKey
+$kb = Ec-GenKey
+$sa = New-Object 'byte[]' 32; $sb = New-Object 'byte[]' 32
+$okA = Ec-Shared $ka[0] $kb[1] 0 $sa 0
+$okB = Ec-Shared $kb[0] $ka[1] 0 $sb 0
+Assert-Eq ($okA -and $okB) $true 'Ec-Shared accepts both fresh public keys'
+Assert-Hex $sa (Bytes2Hex $sb) 'two fresh key pairs agree on the shared secret'
 
 # ── TLS 1.3 key schedule (RFC 8448 §3, the simple 1-RTT handshake) ──
 # Inputs are the RFC's: the ECDH output and the transcript hashes. The two transcript

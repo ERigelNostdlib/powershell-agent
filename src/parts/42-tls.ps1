@@ -15,6 +15,9 @@
     #   raw     the phase's secret · hsSecret/svSecret its client/server traffic secrets
     #   pend     decrypted plaintext not read yet · poff where the next read resumes
     #   rto      socket receive limit · err  the last failure, for the debug lines
+    #   kp       the key pair Conn-Open made before the connection, until the ClientHello
+    #            takes it (a server gives a silent client about ten seconds: the share is
+    #            not made while it waits)
     # The same read/write entry points serve the plain and the secure leg, so the layers
     # above never branch on it.
 
@@ -212,8 +215,11 @@
         return $true
     }
     function Tls-ClientHello($c, [string]$hname) {
-        $kp = Ec-GenKey
+        # the key share: the pair made before the connection (Conn-Open), else a fresh one
+        $kp = $c.kp
+        if (-not $kp) { $kp = Ec-GenKey }
         $c.priv = $kp[0]
+        $c.kp = $null
         $hb = U8 $hname
         $exts = New-Object 'System.Collections.ArrayList'
         # server_name: the extension over a ServerNameList of one host_name entry
@@ -271,9 +277,14 @@
     function Conn-Open($addr, [int]$port, [bool]$secure, [string]$hname, [int64]$rto, [int]$connectSec = 5) {
         $script:dialErr = ''
         $script:dialStatus = -1
+        # The key share is made BEFORE the connection: a server gives a silent client about
+        # ten seconds for its ClientHello, and the share is one curve multiplication in
+        # script. It rides the connection table until Tls-ClientHello takes it.
+        $kp = $null
+        if ($secure) { $kp = Ec-GenKey }
         $s = Sock-Create $addr $port $connectSec
         if (-not $s) { $script:dialErr = 'connect'; return $null }
-        $c = @{ s = $s; secure = $secure; hs = 0; cKey = $null; sKey = $null; cIv = $null; sIv = $null; cSeq = [uint64]0; sSeq = [uint64]0; tr = $null; hb = $null; priv = $null; raw = $null; hsSecret = $null; svSecret = $null; pend = $null; poff = 0; rto = $rto; err = '' }
+        $c = @{ s = $s; secure = $secure; hs = 0; cKey = $null; sKey = $null; cIv = $null; sIv = $null; cSeq = [uint64]0; sSeq = [uint64]0; tr = $null; hb = $null; priv = $null; kp = $kp; raw = $null; hsSecret = $null; svSecret = $null; pend = $null; poff = 0; rto = $rto; err = '' }
         if ($secure) {
             $c.tr = New-Object 'System.Collections.ArrayList'
             if (-not (Tls-Start $c $hname)) { $script:dialErr = ('' + $c.err); Conn-Close $c; return $null }

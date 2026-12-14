@@ -189,6 +189,31 @@ if (-not $NoNetwork) {
 }
 
 if (-not $NoLoopback) {
+    # ── the key share is made before the connection ──
+    # A server gives a silent client about ten seconds for its ClientHello and the share is
+    # one curve multiplication, so Conn-Open makes it before it opens the socket. The order
+    # is recorded by wrapping the two; the address has no listener, so nothing leaves the box.
+    $realGenKey = ${function:Ec-GenKey}
+    $realSockCreate = ${function:Sock-Create}
+    $script:openOrder = @()
+    function Ec-GenKey { $script:openOrder += 'key'; return (& $realGenKey) }
+    function Sock-Create($addr, [int]$port, [int]$connectSec = 5) { $script:openOrder += 'socket'; return (& $realSockCreate $addr $port $connectSec) }
+    try {
+        $c = Conn-Open @{ v6 = $false; b = [byte[]](127, 0, 0, 6) } 443 $true 'x' (Timeout-Ticks 20) 1
+        $seenSecure = ($script:openOrder -join ',')
+        $script:openOrder = @()
+        $c = Conn-Open @{ v6 = $false; b = [byte[]](127, 0, 0, 6) } 443 $false 'x' (Timeout-Ticks 20) 1
+        $seenPlain = ($script:openOrder -join ',')
+    } finally {
+        Set-Item function:Ec-GenKey $realGenKey
+        Set-Item function:Sock-Create $realSockCreate
+    }
+    Assert-True ($seenSecure -eq 'key,socket') ('a secure connection makes its key share BEFORE the socket is opened (' + $seenSecure + ')')
+    Assert-True ($seenPlain -eq 'socket') ('a plain one makes none (' + $seenPlain + ')')
+    $recorded = $script:openOrder.Count
+    $c = Conn-Open @{ v6 = $false; b = [byte[]](127, 0, 0, 6) } 443 $true 'x' (Timeout-Ticks 20) 1
+    Assert-True ($script:openOrder.Count -eq $recorded) 'the wrappers are removed again (nothing recorded by a later connection)'
+
     # ── WebSocket against the loopback peer the test starts (tests/wspeer.py) ──
     # The peer plays the server's side of a fixed conversation and reports what it saw.
     $dir = Split-Path -Parent $MyInvocation.MyCommand.Path

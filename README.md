@@ -26,7 +26,7 @@ bitnesses. Every construct is .NET 2.0-safe: no shift operators, no `::new()`, n
 | File manager | `NtQueryDirectoryFile`, `NtReadFile`, a streamed SHA-256. Logical drives only; a directory too big for one reply is listed page by page. |
 | Screen | PIA's two commands on the bare Win32 surface: `EnumDisplayDevicesW` / `EnumDisplaySettingsW` name the displays, `BitBlt` copies one into a DIB section, the Windows Imaging Component — COM, called on its vtables — encodes the JPEG. The Win32 and COM entry points are bound like ntdll's; a module the process lacks is loaded with `LdrLoadDll`. |
 | Shell | A `cmd.exe` on named pipes, started with `NtCreateUserProcess` over a console that has no window; only its two pipe ends are inherited. |
-| Crypto | ChaCha20-Poly1305, SHA-256, HMAC, HKDF and secp256r1 in script (SHA-256 and the CSPRNG from mscorlib). |
+| Crypto | ChaCha20-Poly1305, SHA-256, HMAC, HKDF and secp256r1 in script (SHA-256 and the CSPRNG from mscorlib). The curve work is Jacobian points and a scalar multiplication by 4-bit sliding windows — short, and not constant-time. The TLS key share is made before the connection, so only the shared secret runs while the server waits. |
 | Exit | `RtlExitUserProcess(0)` — the process ends inside the agent. |
 
 The source is layered — `src/header.ps1`, then one file per layer under
@@ -189,12 +189,12 @@ Everything below runs on real Windows PowerShell 5.1, 64- and 32-bit (`tests/`):
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-kernel.ps1      # the ntdll bootstrap, against Process.Modules / NtQueryInformationProcess
-powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-crypto.ps1      # RFC 8439 / 4231 / 5869 / 8446-§3 and secp256r1 vectors
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-crypto.ps1      # RFC 8439 / 4231 / 5869 / 8446-§3; secp256r1: vectors, a reference ladder, what a multiplication costs
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-identity.ps1    # the identity, against the registry, WMI and the environment
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-fs.ps1          # list / read / hash, against the OS and the panel's own parser
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-shell.ps1       # the hidden-console shell, its windows, its teardown
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-screen.ps1      # the screen: the encoder's layout, the change detection, the real displays
-powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-net.ps1         # sockets, DoH, TLS 1.3, WebSocket, the dial order (-NoNetwork keeps it offline)
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-net.ps1         # sockets, DoH, TLS 1.3, WebSocket, the dial order, the key share's place in it (-NoNetwork keeps it offline)
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-agent.ps1       # the BUILT agent end to end, against tests/hubpeer.py and tests/dialpeer.py
 ```
 
@@ -206,6 +206,14 @@ every display) — closes the socket twice (one re-dial — the listing the firs
 open must be gone — then `'fail'`), sends Exit, refuses an upgrade, and sends one
 UpgradeNative whose image is two bytes that loop forever — the agent must answer status 0 and
 then nothing: the hand-off to the staged image is what the test proves, in both bitnesses.
+
+`test-crypto.ps1` pins the curve arithmetic three ways: the field add and subtract against a
+loop-based reference in every aliasing; the scalar multiplication against published values,
+against a plain-Python curve for scalars that exercise every window shape, and against a
+reference ladder the test keeps; and — because a slow multiplication is the one failure no
+vector shows — a count of the field multiplications one multiplication costs (8 per doubling,
+16 per addition: no scalar costs more than 3168, a ladder's doublings and additions would
+need 6144). `test-net.ps1` checks that the key share is made before the socket is opened.
 
 `dialpeer.py` stands in for a content network's edge and for the listener behind it (stdlib
 Python, loopback only): one port on six loopback addresses, five of them playing the edge
@@ -246,21 +254,27 @@ powershell -NoProfile -Command "& { `$env:W_URL = `$null; . .\dist\powershell-ag
 ## Cost of doing it in script
 
 Measured on one development box (Windows 11, PowerShell 5.1 x64); the 32-bit host measures
-the same. A TLS 1.3 handshake costs about **9 s** (two P-256 scalar multiplications), a DoH
-lookup about **9 s** (one handshake), and an edge address that refuses the name about **4 s**
-— the edge's alert ends the handshake after the first of the two. What the first dial of a
-named `wss://` listener costs depends on where the listener is:
+about a tenth more. The curve arithmetic is what costs, and a server does not wait for it:
+**a server that answers TLS gives a silent client about ten seconds per handshake message —
+Cloudflare's edge drops the connection at eleven.** So the agent makes its key share before
+it opens the connection, and the one curve step that runs with the server waiting, the shared
+secret, costs about **1.3 s** — eight seconds to spare on this box, and a target several
+times slower per core still inside the limit. A whole TLS 1.3 handshake is about **3 s** (two
+such steps and the key schedule), a DoH lookup about **3 s** (one handshake), and an edge
+address that refuses the name about **1.4 s** — the edge's alert ends the handshake after the
+first of the two. What the first dial of a named `wss://` listener costs depends on where the
+listener is:
 
 | The listener | The first dial | About |
 |---|---|---|
-| behind Cloudflare | one edge address: the connection, the handshake, the upgrade's `101` — no lookup | **10 s** |
-| anywhere else | five refusals, the AAAA lookup, the A lookup, the handshake | **47 s** |
+| behind Cloudflare | one edge address: the connection, the handshake, the upgrade's `101` — no lookup | **3.5 s** |
+| anywhere else | five refusals, the AAAA lookup, the A lookup, the handshake | **18 s** |
 
-5 × 4 s + 9 s + 9 s + 9 s; the five refusals in a row measure 20 s (the 32-bit host about a
-tenth more for these). The resolver's own path
-(the two lookups and the handshake) is about 26 s of that — a listener not on Cloudflare pays
-the refusals on top of it. An edge address that does not answer costs its 3 s connect limit
-and the dial moves on. Every later connection costs about 9 — through the edge address that
+5 × 1.4 s + 3 s + 3 s + 3.5 s; the five refusals in a row measure 7 s. The resolver's own path
+(the two lookups and the handshake) is about 10 s of that — a listener not on Cloudflare pays
+the refusals on top of it, and its own time to answer the upgrade on top of that. An edge
+address that does not answer costs its 3 s connect limit
+and the dial moves on. Every later connection costs about 3.5 s — through the edge address that
 took the dial, or the resolved address, both remembered — with one exception: a `wss://`
 listener that is not on Cloudflare pays the five attempts again on its re-dial, because a
 refused handshake proves nothing and the list is never skipped for it. Record traffic runs near

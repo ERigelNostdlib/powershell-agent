@@ -57,30 +57,46 @@
     }
 
     # ── list ──────────────────────────────────────────────────────────────────────
-    # The volume serial of a drive root ("C:\"), 0 when the volume cannot be asked.
-    function Fs-VolumeSerial([string]$root) {
-        # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE: the same open as a listing.
-        # (The GENERIC_* bits are kernel32's business - NtCreateFile rejects them.)
-        $h = Fs-Open $root 1114224 7 1 33
-        if (-not $h) { return [uint32]0 }
-        $iosb = New-Iosb
-        $buf = New-Object 'byte[]' 128
-        $st = [int](Nc $K.qvf @([IntPtr]$h, [byte[]]$iosb, [byte[]]$buf, [uint32]128, [int]1))
-        Nt-Close $h
-        # STATUS_BUFFER_OVERFLOW still filled the fixed head the serial sits in
-        if ($st -ne 0 -and $st -ne -2147483643) { return [uint32]0 }
-        return (RdU32 $buf 8)
-    }
-    # The roots: every logical drive as a "X:\" entry with its type and volume serial. The
-    # entries, comma-wrapped (an ArrayList would unroll on the way out); on a failed query an
-    # empty list, with $script:fsStatus = the NTSTATUS.
-    function Fs-DriveEntries {
+    # The DOS device map of the logon session: 36 bytes, the bitmask of the drive letters
+    # and then one Win32 drive type constant per letter A..Z. The map, or $null with
+    # $script:fsStatus = the NTSTATUS.
+    function Fs-DriveMap {
         $script:fsStatus = 0
         $dm = New-Object 'byte[]' 36
         $rlp = MemAlloc 4
         $st = [int](Nc $K.qip @([IntPtr](-1), [int]23, [byte[]]$dm, [uint32]36, [IntPtr]$rlp))
         MemFree $rlp
-        if ($st -lt 0) { $script:fsStatus = $st; return ,(New-Object 'System.Collections.ArrayList') }
+        if ($st -lt 0) { $script:fsStatus = $st; return $null }
+        return ,$dm
+    }
+    # The volume serial of a drive root ("C:\"), 0 when the volume cannot be asked. The open
+    # reports through the shared status like every open does, but that is this query's own
+    # business: the status is left as it was found, so a root that cannot be opened (an empty
+    # optical drive, a card slot with no card) never reads as a failure of the caller's.
+    function Fs-VolumeSerial([string]$root) {
+        $keep = $script:fsStatus
+        $serial = [uint32]0
+        # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE: the same open as a listing.
+        # (The GENERIC_* bits are kernel32's business - NtCreateFile rejects them.)
+        $h = Fs-Open $root 1114224 7 1 33
+        if ($h) {
+            $iosb = New-Iosb
+            $buf = New-Object 'byte[]' 128
+            $st = [int](Nc $K.qvf @([IntPtr]$h, [byte[]]$iosb, [byte[]]$buf, [uint32]128, [int]1))
+            Nt-Close $h
+            # STATUS_BUFFER_OVERFLOW still filled the fixed head the serial sits in
+            if ($st -eq 0 -or $st -eq -2147483643) { $serial = (RdU32 $buf 8) }
+        }
+        $script:fsStatus = $keep
+        return $serial
+    }
+    # The roots: every logical drive in the map as a "X:\" entry with its type and volume
+    # serial - a drive whose root cannot be opened among them, with the serial 0. The
+    # entries, comma-wrapped (an ArrayList would unroll on the way out); $null, with
+    # $script:fsStatus = the NTSTATUS, when the map itself cannot be read.
+    function Fs-DriveEntries {
+        $dm = Fs-DriveMap
+        if ($null -eq $dm) { return $null }
         $map = RdU32 $dm 0
         $entries = New-Object 'System.Collections.ArrayList'
         $i = 0
@@ -162,18 +178,18 @@
         return [int](@($t.InvokeMember('TickCount', 'GetProperty,Public,Static', $null, $null, $null))[0])
     }
 
-    # Starts a listing of $path: its state, or $null with $script:fsStatus = the NTSTATUS
-    # (0 when the roots could not be read at all). An empty path is the roots, read once
-    # here; anything else is a directory kept open across its pages. Opened before anything
-    # is evicted, so a failed OPEN costs no other listing; with every slot busy the one read
-    # longest ago goes.
+    # Starts a listing of $path: its state, or $null with $script:fsStatus = the NTSTATUS (for
+    # the roots, the device map's own query: a drive in the map that cannot be opened is no
+    # failure). An empty path is the roots, read once here; anything else is a directory kept
+    # open across its pages. Opened before anything is evicted, so a failed OPEN costs no
+    # other listing; with every slot busy the one read longest ago goes.
     function Fs-ListingOpen([string]$path, [uint32]$max) {
         $script:fsStatus = 0
         $h = [IntPtr]::Zero
         $roots = $null
         if ($path -eq '') {
             $roots = Fs-DriveEntries
-            if ($script:fsStatus -ne 0) { return $null }
+            if ($null -eq $roots) { return $null }
         } else {
             # FILE_LIST_DIRECTORY | SYNCHRONIZE · share read|write|delete · FILE_OPEN ·
             # FILE_DIRECTORY_FILE | FILE_SYNCHRONOUS_IO_NONALERT

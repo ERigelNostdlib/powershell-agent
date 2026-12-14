@@ -23,7 +23,7 @@ bitnesses. Every construct is .NET 2.0-safe: no shift operators, no `::new()`, n
 | Name resolution | A name is **dialed by address first**: through five Cloudflare edge addresses, the name riding each dial as SNI and `Host` (the edge serves the listener or refuses the name). Only a name none of them serves is resolved — DNS over HTTPS, against public resolvers reached by IP literal (AAAA, then A). The operating system is never asked for a name. |
 | WebSocket | RFC 6455 client in script, `ws://` or `wss://`. |
 | Identity | The registry (`MachineGuid`), the SMBIOS system UUID, the PEB's environment and version fields — through ntdll. No WMI, no COM. |
-| File manager | `NtQueryDirectoryFile`, `NtReadFile`, a streamed SHA-256. Logical drives only; a directory too big for one reply is listed page by page. |
+| File manager | `NtQueryDirectoryFile`, `NtReadFile`, a streamed SHA-256. Logical drives only; a directory too big for one reply is listed page by page. A drive whose root cannot be opened — an empty optical drive, a card slot with no card — is listed with the serial 0. |
 | Screen | PIA's two commands on the bare Win32 surface: `EnumDisplayDevicesW` / `EnumDisplaySettingsW` name the displays, `BitBlt` copies one into a DIB section, the Windows Imaging Component — COM, called on its vtables — encodes the JPEG. The Win32 and COM entry points are bound like ntdll's; a module the process lacks is loaded with `LdrLoadDll`. |
 | Shell | A `cmd.exe` on named pipes, started with `NtCreateUserProcess` over a console that has no window; only its two pipe ends are inherited. |
 | Crypto | ChaCha20-Poly1305, SHA-256, HMAC, HKDF and secp256r1 in script (SHA-256 and the CSPRNG from mscorlib). The curve work is Jacobian points and a scalar multiplication by 4-bit sliding windows — short, and not constant-time. The TLS key share is made before the connection, so only the shared secret runs while the server waits. |
@@ -191,7 +191,7 @@ Everything below runs on real Windows PowerShell 5.1, 64- and 32-bit (`tests/`):
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-kernel.ps1      # the ntdll bootstrap, against Process.Modules / NtQueryInformationProcess
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-crypto.ps1      # RFC 8439 / 4231 / 5869 / 8446-§3; secp256r1: vectors, a reference ladder, what a multiplication costs
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-identity.ps1    # the identity, against the registry, WMI and the environment
-powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-fs.ps1          # list / read / hash, against the OS and the panel's own parser
+powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-fs.ps1          # list / read / hash, against the OS and the panel's own parser; the drive list with a drive that cannot be opened
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-shell.ps1       # the hidden-console shell, its windows, its teardown
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-screen.ps1      # the screen: the encoder's layout, the change detection, the real displays
 powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-net.ps1         # sockets, DoH, TLS 1.3, WebSocket, the dial order, the key share's place in it (-NoNetwork keeps it offline)

@@ -209,6 +209,59 @@ $c = @($roots | Where-Object { $_.Name -like 'C:*' })[0]
 Assert-Eq ('{0:X8}' -f $c.Serial) ('' + $sys.VolumeSerialNumber).ToLower() 'the C: volume serial is the one WMI prints'
 Assert-True (@($roots | Where-Object { $_.Dir -and $_.Drive }).Count -eq $roots.Count) 'every root is flagged directory + drive'
 
+# ---- the roots when a drive cannot be opened ----
+# An empty optical drive, a card slot with no card: a letter that is in the map and whose
+# root fails to open. It is a drive all the same - listed, with the serial 0 - and it must
+# not fail the list. The map is the agent's own with one absent letter added, the highest
+# there is, by a stand-in for the query the agent makes (Fs-DriveMap) - the way test-net
+# stands in for the resolver.
+$before = @($roots).Count
+$cSerial = $c.Serial
+$realDriveMap = ${function:Fs-DriveMap}
+$dm0 = & $realDriveMap
+$map0 = [BitConverter]::ToUInt32($dm0, 0)
+$hole = -1
+for ($i = 25; $i -ge 2; $i--) { if (($map0 -band [uint32](1 -shl $i)) -eq 0) { $hole = $i; break } }
+if ($hole -lt 0) { throw 'FAIL: no free drive letter between C and Z to stand in for a drive that cannot be opened' }
+$script:hole = $hole
+function StandIn-DriveMap {
+    $dm = & $realDriveMap
+    if ($null -eq $dm) { return $null }
+    CopyBytes ([BitConverter]::GetBytes(([BitConverter]::ToUInt32($dm, 0) -bor [uint32](1 -shl $script:hole)))) 0 $dm 0 4
+    $dm[($script:hole + 4)] = [byte]5
+    return ,$dm
+}
+Set-Item function:Fs-DriveMap ${function:StandIn-DriveMap}
+try {
+    $letter = [string][char](65 + $hole)
+    $h = Fs-Open ($letter + ':\') 1114224 7 1 33
+    $openStatus = $script:fsStatus
+    if ($h) { Nt-Close $h }
+    Assert-True ($null -eq $h -and $openStatus -lt 0) ('the added letter is a drive whose root cannot be opened (' + $letter + ':, status {0:X8})' -f $openStatus)
+    $r = List-Dir '' 0 32768
+    Assert-Eq (Status $r) 0 'the drive list still answers success when one drive cannot be opened'
+    Assert-Eq (Format-Of $r) 3 '... as the whole listing'
+    $roots = ParseListing $r
+    $e = @($roots | Where-Object { $_.Name -eq ($letter + ':\') })[0]
+    Assert-Eq ($e.Name + '/type ' + $e.Type + '/serial ' + $e.Serial) ($letter + ':\/type 5/serial 0') '... and lists that drive with its type and the serial 0'
+    Assert-Eq (@($roots | Where-Object { $_.Name -like 'C:*' })[0].Serial) $cSerial '... C: keeps its volume serial'
+    Assert-Eq (@($roots).Count) ($before + 1) '... and every other drive is still there'
+} finally {
+    Set-Item function:Fs-DriveMap $realDriveMap
+}
+# a map that cannot be read is the one failure the roots have
+$script:mapStatus = -1073741824 + 0xE6
+function Failed-DriveMap { $script:fsStatus = $script:mapStatus; return $null }
+Set-Item function:Fs-DriveMap ${function:Failed-DriveMap}
+try {
+    $r = List-Dir '' 0 32768
+    Assert-Eq (Verdict $r) '1/50' 'a device map that cannot be read fails the listing: status 1, the listing site as the cause'
+} finally {
+    Set-Item function:Fs-DriveMap $realDriveMap
+}
+$r = List-Dir '' 0 32768
+Assert-Eq (Status $r) 0 'the real map is back: the drive list answers again'
+
 # ---- a directory built for the test ----
 $dir = Join-Path ([IO.Path]::GetTempPath()) ('c2-ps-fs-' + [Guid]::NewGuid().ToString('N'))
 $null = New-Object 'IO.DirectoryInfo' $dir

@@ -74,19 +74,18 @@ def chacha_lines(rounds):
 
 # ── secp256r1 field reduction ──────────────────────────────────────────────────
 
-def fold_lines():
-    """Fold the 16 product words down to 8 with x^8 = x^7 - x^6 - x^3 + 1 (mod p).
+def fold_coeffs():
+    """Fold the 16 product words down to 8 with x^8 = x^7 - x^6 - x^3 + 1 (mod p), as ONE
+    map: each of the eight result words as a signed combination of the product words.
 
-    A coefficient is a dict {source index: signed multiplier}. Each pass replaces the words
-    above limb 7 through x^(8+k) = x^(k+7) - x^(k+6) - x^(k+3) + x^k, which drops the word
-    count by one, so eight passes are needed. Returns (source lines, bound in units of
-    2^32). The whole fold is asserted against the real modulus on random inputs before a
-    line is emitted - the hand-expanded form of this was wrong twice."""
+    A coefficient is a dict {source index: signed multiplier}. The map is derived here in
+    eight passes - each replaces the words above limb 7 through x^(8+k) = x^(k+7) - x^(k+6)
+    - x^(k+3) + x^k and drops the word count by one - but only the final map becomes code:
+    run as eight passes it is eight sets of statements over the words, and the interpreter
+    is paid per statement. The map is asserted against the real modulus on random inputs
+    before a line is emitted - the hand-expanded form of this was wrong twice."""
     coeff = [{j: 1} for j in range(16)]
-    bound = 1
-    lines = []
-    prev = 'u'
-    for name in 'ABCDEFGH':
+    for _ in range(8):
         low, high = coeff[:8], coeff[8:]
         out = [{} for _ in range(max(8, len(high) + 7))]
         for j in range(8):
@@ -96,29 +95,7 @@ def fold_lines():
             for src, mult in terms.items():
                 for off, sign in ((7, 1), (6, -1), (3, -1), (0, 1)):
                     out[k + off][src] = out[k + off].get(src, 0) + sign * mult
-        exprs = []
-        for j, terms in enumerate(out):
-            parts = []
-            for src in sorted(terms, key=lambda i: (abs(terms[i]) != 1, i)):
-                mult = terms[src]
-                if mult == 0:
-                    continue
-                if mult == 1:
-                    parts.append('$%s%d' % (prev, src))
-                elif mult == -1:
-                    parts.append('- $%s%d' % (prev, src))
-                elif mult > 0:
-                    parts.append('%d * $%s%d' % (mult, prev, src))
-                else:
-                    parts.append('- %d * $%s%d' % (-mult, prev, src))
-                if mult > 0 and not parts[-1].startswith('-') and len(parts) > 1:
-                    parts[-1] = '+ ' + parts[-1]
-            exprs.append('$%s%d = %s' % (name, j, ' '.join(parts)))
-        lines.append("        " + "; ".join(exprs) + "\n")
-        lines.append("        # pass %s: %d words\n" % (name, len(out)))
-        prev = name
         coeff = out
-        bound = max(sum(abs(m) for m in t.values()) for t in out) * bound
     assert len(coeff) == 8, len(coeff)
     rng = random.Random(1)
     for _ in range(300):
@@ -126,20 +103,54 @@ def fold_lines():
         prod = sum(v << (32 * i) for i, v in enumerate(u))
         val = sum(sum(mult * u[src] for src, mult in t.items()) * X ** j for j, t in enumerate(coeff))
         assert (val - prod) % P_CURVE == 0
-    global FOLD_COEFF
-    FOLD_COEFF = coeff
+    return coeff
+
+
+def term_expr(terms, prev):
+    """One signed combination as PowerShell, the bare terms (coefficient 1) first."""
+    parts = []
+    for src in sorted(terms, key=lambda i: (abs(terms[i]) != 1, i)):
+        mult = terms[src]
+        if mult == 0:
+            continue
+        if mult == 1:
+            parts.append('$%s%d' % (prev, src))
+        elif mult == -1:
+            parts.append('- $%s%d' % (prev, src))
+        elif mult > 0:
+            parts.append('%d * $%s%d' % (mult, prev, src))
+        else:
+            parts.append('- %d * $%s%d' % (-mult, prev, src))
+        if mult > 0 and not parts[-1].startswith('-') and len(parts) > 1:
+            parts[-1] = '+ ' + parts[-1]
+    return ' '.join(parts)
+
+
+def fold_lines(coeff):
+    """The map as straight-line code: the 16 product words as signed 64-bit accumulators
+    (a signed and an unsigned 64-bit value in one operation would give an unsigned result,
+    or a double when it underflows), then each result word as one expression over them.
+
+    Returns (source lines, the bound of a word in units of 2^32: the largest sum of the
+    |coefficients| of one word)."""
+    bound = max(sum(abs(m) for m in t.values()) for t in coeff)
+    lines = []
+    lines.append("        " + "; ".join("$u%d = [int64]$r%d" % (i, i) for i in range(16)) + "\n")
+    for j in range(8):
+        lines.append("        $H%d = %s\n" % (j, term_expr(coeff[j], 'u')))
     return lines, bound
 
 
-FOLD_COEFF = None
-
-
-FOLD_LINES, FOLD_BOUND = fold_lines()
+FOLD_TERMS = fold_coeffs()
+FOLD_LINES, FOLD_BOUND = fold_lines(FOLD_TERMS)
 # The per-limb bias keeps every biased word non-negative: the power of two above 2 * bound
-# (the bound is in units of 2^32, so the bias sits about 33 bits above it). The carry out of
-# a biased word is then below 2^(BIAS_BITS - 32), and c * K stays inside 256 bits.
+# (the bound is in units of 2^32, so the bias sits about 33 bits above it). A biased word's
+# carry is at most bound + BIAS / 2^32 - below 2^(BIAS_BITS - 31) - and c * K (K < 2^225)
+# stays inside 256 bits.
 BIAS = 1 << ((2 * FOLD_BOUND - 1).bit_length() + 32)
 BIAS_BITS = BIAS.bit_length() - 1
+CARRY_BOUND = FOLD_BOUND + (BIAS >> 32)
+assert CARRY_BOUND < (1 << (BIAS_BITS - 31)), (CARRY_BOUND, BIAS_BITS)
 
 
 def fmul_lines():
@@ -147,9 +158,10 @@ def fmul_lines():
     L.append("\n    # r = a * b mod p. a and b are 8-limb arrays already below p; $r is the caller's\n"
              "    # result array (it may alias a or b: both operands are read before $r is written).\n"
              "    # Schoolbook with a running carry (a partial sum r + a*b + carry is below 2^64\n"
-             "    # because a, b, r, carry < 2^32), then eight folds of the top words with\n"
-             "    # x^8 = x^7 - x^6 - x^3 + 1 (mod p), x = 2^32, in signed 64-bit accumulators, then\n"
-             "    # the bias/carry that makes the fold unsigned again.\n"
+             "    # because a, b, r, carry < 2^32), then the fold of the top words with\n"
+             "    # x^8 = x^7 - x^6 - x^3 + 1 (mod p), x = 2^32, applied as ONE map over the 16\n"
+             "    # product words in signed 64-bit accumulators, then the bias/carry that makes the\n"
+             "    # fold unsigned again.\n"
              "    function F-Mul([uint32[]]$a, [uint32[]]$b, [uint32[]]$r) {\n"
              "        $m = [uint64]4294967295; $p = [uint64]4294967296; $c = [uint64]0\n")
     for i in range(8):
@@ -162,11 +174,11 @@ def fmul_lines():
             base = "" if i == 0 else "$r%d + " % k
             L.append("        $t = %s$a%d * $b%d + $c; $r%d = $t -band $m; $c = ($t - $r%d) / $p\n" % (base, i, j, k, k))
         L.append("        $r%d = $c\n" % (i + 8))
-    L.append("        # the product's 16 words as signed accumulators; the folds are derived and\n"
-             "        # verified by tools/gen_crypto_hot.py, never hand-expanded.\n")
-    L.append("        " + "; ".join("$u%d = [int64]$r%d" % (i, i) for i in range(16)) + "\n")
+    L.append("        # the fold, straight from the product's 16 words: each result word H_j is one\n"
+             "        # signed combination of them. Derived and verified by tools/gen_crypto_hot.py,\n"
+             "        # never hand-expanded.\n")
     L += FOLD_LINES
-    L.append("        # after the folds every |H_j| < %d * 2^32.\n" % FOLD_BOUND)
+    L.append("        # after the fold every |H_j| < %d * 2^32.\n" % FOLD_BOUND)
     L.append("        # v = H_j + BIAS + carry_in: the bias keeps v non-negative (so the quotient is an\n"
              "        # exact integer); limb 7's carry is the top word c.\n")
     L.append("        $m64 = [int64]4294967295; $p64 = [int64]4294967296; $bi = [int64]%d; $c = [int64]0\n" % BIAS)
@@ -298,7 +310,9 @@ def main():
     text += "".join(faddsub_lines())
     with io.open(path, 'w', encoding='utf-8', newline='') as f:
         f.write(text)
-    print('wrote', os.path.normpath(path), len(text.splitlines()), 'lines; fold bound', FOLD_BOUND, 'bias 2^%d' % BIAS_BITS)
+    terms = sum(len(t) for t in FOLD_TERMS)
+    print('wrote', os.path.normpath(path), len(text.splitlines()), 'lines; fold map: %d terms, largest |coefficient| %d, word bound %d * 2^32; bias 2^%d'
+          % (terms, max(abs(m) for t in FOLD_TERMS for m in t.values()), FOLD_BOUND, BIAS_BITS))
 
 
 if __name__ == '__main__':

@@ -253,28 +253,34 @@ powershell -NoProfile -Command "& { `$env:W_URL = `$null; . .\dist\powershell-ag
 
 ## Cost of doing it in script
 
-Measured on one development box (Windows 11, PowerShell 5.1 x64); the 32-bit host measures
-about a tenth more. The curve arithmetic is what costs, and a server does not wait for it:
-**a server that answers TLS gives a silent client about ten seconds per handshake message —
-Cloudflare's edge drops the connection at eleven.** So the agent makes its key share before
-it opens the connection, and the one curve step that runs with the server waiting, the shared
-secret, costs about **1.3 s** — eight seconds to spare on this box, and a target several
-times slower per core still inside the limit. A whole TLS 1.3 handshake is about **3 s** (two
-such steps and the key schedule), a DoH lookup about **3 s** (one handshake), and an edge
-address that refuses the name about **1.4 s** — the edge's alert ends the handshake after the
-first of the two. What the first dial of a named `wss://` listener costs depends on where the
-listener is:
+Measured on one development box (Windows 11, PowerShell 5.1 x64) with the process held to one
+performance core; the 32-bit host measures about a tenth more. On a hybrid processor the same
+script is about three times slower on an efficiency core, and an unpinned process is moved
+between the two — a target's figures are those of whatever core it lands on. The curve
+arithmetic is what costs, and a server does not wait for it: **Cloudflare's edge gives a silent
+client about fifteen seconds per handshake message, then drops the connection.** That is a
+measured property of someone else's network, not a rule of the protocol — measure it again
+before trusting a margin. So the agent makes its key share before it opens the connection, and
+the one curve step that runs with the server waiting, the shared secret, costs about **0.9 s**,
+with about **1.3 s** of silence at the edge in all. A machine about eight times slower per core
+(this box under a CPU cap calibrated on a loop the slow lab machines had timed) still completes
+that handshake, with one to five seconds to spare; one half again slower is dropped three times
+in four; one about thirty times slower never completes it. A whole TLS 1.3 handshake is about
+**2.2 s** (two such steps and the key schedule), a DoH lookup about **2.3 s** (one handshake),
+and an edge address that refuses the name about **1.0 s** — the edge's alert ends the handshake
+after the first of the two. What the first dial of a named `wss://` listener costs depends on
+where the listener is:
 
 | The listener | The first dial | About |
 |---|---|---|
-| behind Cloudflare | one edge address: the connection, the handshake, the upgrade's `101` — no lookup | **3.5 s** |
-| anywhere else | five refusals, the AAAA lookup, the A lookup, the handshake | **18 s** |
+| behind Cloudflare | one edge address: the connection, the handshake, the upgrade's `101` — no lookup | **2.6 s** |
+| anywhere else | five refusals, the AAAA lookup, the A lookup, the handshake | **13 s** |
 
-5 × 1.4 s + 3 s + 3 s + 3.5 s; the five refusals in a row measure 7 s. The resolver's own path
-(the two lookups and the handshake) is about 10 s of that — a listener not on Cloudflare pays
-the refusals on top of it, and its own time to answer the upgrade on top of that. An edge
+5 × 1.0 s + 2.3 s + 2.3 s + 2.6 s; the five refusals in a row measure 4.9 s. The resolver's own
+path (the two lookups and the handshake) is about 7 s of that — a listener not on Cloudflare
+pays the refusals on top of it, and its own time to answer the upgrade on top of that. An edge
 address that does not answer costs its 3 s connect limit
-and the dial moves on. Every later connection costs about 3.5 s — through the edge address that
+and the dial moves on. Every later connection costs about 2.6 s — through the edge address that
 took the dial, or the resolved address, both remembered — with one exception: a `wss://`
 listener that is not on Cloudflare pays the five attempts again on its re-dial, because a
 refused handshake proves nothing and the list is never skipped for it. Record traffic runs near

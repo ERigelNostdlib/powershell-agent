@@ -5,9 +5,11 @@
     # bits: one doubling per bit and about one addition per four, against a table of the odd
     # multiples P, 3P, .., 15P. It is NOT constant-time - the windows follow the bits of the
     # scalar - and does not claim to be: nothing in an interpreter is. What it has to be is
-    # SHORT. A server that answers TLS gives a silent client about ten seconds per handshake
-    # message, and each curve step here is seconds of script, so the key share is made before
-    # the connection (42-tls.ps1) and only the shared secret runs with the server waiting.
+    # SHORT. A server does not wait for a silent client: Cloudflare's edge gives it about
+    # fifteen seconds per handshake message and then drops the connection (a measured figure,
+    # not a rule - re-measure it before trusting a margin), and each curve step here is
+    # seconds of script on a slow target, so the key share is made before the connection
+    # (42-tls.ps1) and only the shared secret runs with the server waiting.
     # Group order n, curve coefficient b, generator G, p - 2 (the inversion exponent).
     $eN = [uint32[]]@(4234356049, 4089039554, 2803342980, 3169254061, 4294967295, 4294967295, 0, 4294967295)
     $eB = [uint32[]]@(668098635, 1003371582, 3428036854, 1696401072, 1989707452, 3018571093, 2855965671, 1522939352)

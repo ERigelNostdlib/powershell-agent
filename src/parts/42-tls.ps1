@@ -16,8 +16,8 @@
     #   pend     decrypted plaintext not read yet · poff where the next read resumes
     #   rto      socket receive limit · err  the last failure, for the debug lines
     #   kp       the key pair Conn-Open made before the connection, until the ClientHello
-    #            takes it (a server gives a silent client about ten seconds: the share is
-    #            not made while it waits)
+    #            takes it (a server does not wait for a silent client: the share is not made
+    #            while it waits)
     # The same read/write entry points serve the plain and the secure leg, so the layers
     # above never branch on it.
 
@@ -277,8 +277,8 @@
     function Conn-Open($addr, [int]$port, [bool]$secure, [string]$hname, [int64]$rto, [int]$connectSec = 5) {
         $script:dialErr = ''
         $script:dialStatus = -1
-        # The key share is made BEFORE the connection: a server gives a silent client about
-        # ten seconds for its ClientHello, and the share is one curve multiplication in
+        # The key share is made BEFORE the connection: a server gives a silent client seconds,
+        # not minutes, for its ClientHello, and the share is one curve multiplication in
         # script. It rides the connection table until Tls-ClientHello takes it.
         $kp = $null
         if ($secure) { $kp = Ec-GenKey }

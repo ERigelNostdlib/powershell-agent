@@ -12,10 +12,10 @@
     $fP = [uint32[]]@(4294967295, 4294967295, 4294967295, 0, 0, 0, 1, 4294967295)
     # K = 2^256 mod p = x^7 - x^6 - x^3 + 1
     $fK = [uint32[]]@(1, 0, 0, 4294967295, 4294967295, 4294967295, 4294967294, 0)
-    # D = (BIAS * (x^8 - 1) / (x - 1)) mod p with BIAS = 2^62 (F-Mul's per-limb bias),
+    # D = (BIAS * (x^8 - 1) / (x - 1)) mod p with BIAS = 2^37 (F-Mul's per-limb bias),
     # PD = p - D.
-    $fD = [uint32[]]@(1073741824, 1073741824, 1073741824, 0, 1073741824, 1073741824, 0, 2147483648)
-    $fPD = [uint32[]]@(3221225471, 3221225471, 3221225471, 0, 3221225472, 3221225471, 0, 2147483647)
+    $fD = [uint32[]]@(32, 32, 32, 0, 32, 32, 0, 64)
+    $fPD = [uint32[]]@(4294967263, 4294967263, 4294967263, 0, 4294967264, 4294967263, 0, 4294967231)
 
     # One ChaCha20 block XORed into $data[$off .. $off+$len), len <= 64. $s holds the 16
     # state words as uint64 (each < 2^32); the caller owns the counter word. A rotate is a
@@ -721,9 +721,10 @@
     # r = a * b mod p. a and b are 8-limb arrays already below p; $r is the caller's
     # result array (it may alias a or b: both operands are read before $r is written).
     # Schoolbook with a running carry (a partial sum r + a*b + carry is below 2^64
-    # because a, b, r, carry < 2^32), then eight folds of the top words with
-    # x^8 = x^7 - x^6 - x^3 + 1 (mod p), x = 2^32, in signed 64-bit accumulators, then
-    # the bias/carry that makes the fold unsigned again.
+    # because a, b, r, carry < 2^32), then the fold of the top words with
+    # x^8 = x^7 - x^6 - x^3 + 1 (mod p), x = 2^32, applied as ONE map over the 16
+    # product words in signed 64-bit accumulators, then the bias/carry that makes the
+    # fold unsigned again.
     function F-Mul([uint32[]]$a, [uint32[]]$b, [uint32[]]$r) {
         $m = [uint64]4294967295; $p = [uint64]4294967296; $c = [uint64]0
         $a0 = [uint64]$a[0]; $b0 = [uint64]$b[0]
@@ -813,29 +814,22 @@
         $t = $r13 + $a7 * $b6 + $c; $r13 = $t -band $m; $c = ($t - $r13) / $p
         $t = $r14 + $a7 * $b7 + $c; $r14 = $t -band $m; $c = ($t - $r14) / $p
         $r15 = $c
-        # the product's 16 words as signed accumulators; the folds are derived and
-        # verified by tools/gen_crypto_hot.py, never hand-expanded.
+        # the fold, straight from the product's 16 words: each result word H_j is one
+        # signed combination of them. Derived and verified by tools/gen_crypto_hot.py,
+        # never hand-expanded.
         $u0 = [int64]$r0; $u1 = [int64]$r1; $u2 = [int64]$r2; $u3 = [int64]$r3; $u4 = [int64]$r4; $u5 = [int64]$r5; $u6 = [int64]$r6; $u7 = [int64]$r7; $u8 = [int64]$r8; $u9 = [int64]$r9; $u10 = [int64]$r10; $u11 = [int64]$r11; $u12 = [int64]$r12; $u13 = [int64]$r13; $u14 = [int64]$r14; $u15 = [int64]$r15
-        $A0 = $u0 + $u8; $A1 = $u1 + $u9; $A2 = $u2 + $u10; $A3 = $u3 - $u8 + $u11; $A4 = $u4 - $u9 + $u12; $A5 = $u5 - $u10 + $u13; $A6 = $u6 - $u8 - $u11 + $u14; $A7 = $u7 + $u8 - $u9 - $u12 + $u15; $A8 = $u9 - $u10 - $u13; $A9 = $u10 - $u11 - $u14; $A10 = $u11 - $u12 - $u15; $A11 = $u12 - $u13; $A12 = $u13 - $u14; $A13 = $u14 - $u15; $A14 = $u15
-        # pass A: 15 words
-        $B0 = $A0 + $A8 + $A9 - $A10 - $A13; $B1 = $A1 + $A9 + $A10 - $A11 - $A14; $B2 = $A2 + $A10 + $A11 - $A12 - $A15; $B3 = $A3 - $A8 - $A9 + $A10 + $A11 + $A12; $B4 = $A4 - $A9 - $A10 + $A11 + $A12 + $A13; $B5 = $A5 - $A10 - $A11 + $A12 + $A13 + $A14; $B6 = $A6 - $A8 - $A9 + $A10 - $A11 - $A12 + $A14 + $A15 + 2 * $A13; $B7 = $A7 + $A8 + $A11 - $A12 + $A15 - 2 * $A10 - 2 * $A13 + 2 * $A14; $B8 = $A10 + $A12 - 2 * $A11 - 2 * $A14 + 2 * $A15; $B9 = $A11 + $A13 - 2 * $A12 - 2 * $A15; $B10 = $A12 + $A14 - 2 * $A13; $B11 = $A13 + $A15 - 2 * $A14; $B12 = $A14 - 2 * $A15; $B13 = $A15
-        # pass B: 14 words
-        $C0 = $B0 + $B8 + $B9 + $B12 - $B13 - 2 * $B11 - 2 * $B14 + 2 * $B15; $C1 = $B1 + $B9 + $B10 + $B13 - $B14 - 2 * $B12 - 2 * $B15; $C2 = $B2 + $B10 + $B11 + $B14 - $B15 - 2 * $B13; $C3 = $B3 - $B8 - $B9 + $B13 - $B15 + 3 * $B11; $C4 = $B4 - $B9 - $B10 + $B14 + 3 * $B12; $C5 = $B5 - $B10 - $B11 + $B15 + 3 * $B13; $C6 = $B6 - $B8 - $B9 + $B11 + $B13 - 2 * $B12 + 5 * $B14 - 2 * $B15; $C7 = $B7 + $B8 - $B10 - $B14 - 2 * $B11 + 2 * $B12 - 3 * $B13 + 7 * $B15; $C8 = $B11 - $B14 - 3 * $B12 + 3 * $B13 - 3 * $B15; $C9 = $B12 - $B15 - 3 * $B13 + 3 * $B14; $C10 = $B13 - 3 * $B14 + 3 * $B15; $C11 = $B14 - 3 * $B15; $C12 = $B15
-        # pass C: 13 words
-        $D0 = $C0 + $C8 + $C9 - $C11 - $C15 - 2 * $C12 + 2 * $C13 - 3 * $C14; $D1 = $C1 + $C9 + $C10 - $C12 - 2 * $C13 + 2 * $C14 - 3 * $C15; $D2 = $C2 + $C10 + $C11 - $C13 - 2 * $C14 + 2 * $C15; $D3 = $C3 - $C8 - $C9 - $C15 + 2 * $C11 + 3 * $C12 - 2 * $C13 + 2 * $C14; $D4 = $C4 - $C9 - $C10 + 2 * $C12 + 3 * $C13 - 2 * $C14 + 2 * $C15; $D5 = $C5 - $C10 - $C11 + 2 * $C13 + 3 * $C14 - 2 * $C15; $D6 = $C6 - $C8 - $C9 + $C12 - 2 * $C13 + 5 * $C14 + 4 * $C15; $D7 = $C7 + $C8 - $C10 - $C11 - 2 * $C12 + 3 * $C13 - 5 * $C14 + 4 * $C15; $D8 = $C12 - 4 * $C13 + 6 * $C14 - 4 * $C15; $D9 = $C13 - 4 * $C14 + 6 * $C15; $D10 = $C14 - 4 * $C15; $D11 = $C15
-        # pass D: 12 words
-        $E0 = $D0 + $D8 + $D9 - $D11 - $D12 - 2 * $D13 + 3 * $D14 - 5 * $D15; $E1 = $D1 + $D9 + $D10 - $D12 - $D13 - 2 * $D14 + 3 * $D15; $E2 = $D2 + $D10 + $D11 - $D13 - $D14 - 2 * $D15; $E3 = $D3 - $D8 - $D9 + 2 * $D11 + 2 * $D12 + 2 * $D13 - 4 * $D14 + 4 * $D15; $E4 = $D4 - $D9 - $D10 + 2 * $D12 + 2 * $D13 + 2 * $D14 - 4 * $D15; $E5 = $D5 - $D10 - $D11 + 2 * $D13 + 2 * $D14 + 2 * $D15; $E6 = $D6 - $D8 - $D9 - $D14 + 2 * $D13 + 7 * $D15; $E7 = $D7 + $D8 - $D10 - $D11 - $D12 - 2 * $D13 + 5 * $D14 - 6 * $D15; $E8 = $D13 - 5 * $D14 + 10 * $D15; $E9 = $D14 - 5 * $D15; $E10 = $D15
-        # pass E: 11 words
-        $F0 = $E0 + $E8 + $E9 - $E11 - $E12 - $E13 - 2 * $E14 + 5 * $E15; $F1 = $E1 + $E9 + $E10 - $E12 - $E13 - $E14 - 2 * $E15; $F2 = $E2 + $E10 + $E11 - $E13 - $E14 - $E15; $F3 = $E3 - $E8 - $E9 + $E13 + $E14 + 2 * $E11 + 2 * $E12 - 6 * $E15; $F4 = $E4 - $E9 - $E10 + $E14 + $E15 + 2 * $E12 + 2 * $E13; $F5 = $E5 - $E10 - $E11 + $E15 + 2 * $E13 + 2 * $E14; $F6 = $E6 - $E8 - $E9 + $E13 + 4 * $E14 - 3 * $E15; $F7 = $E7 + $E8 - $E10 - $E11 - $E12 - $E13 - $E14 + 9 * $E15; $F8 = $E14 - 6 * $E15; $F9 = $E15
-        # pass F: 10 words
-        $G0 = $F0 + $F8 + $F9 - $F11 - $F12 - $F13 - $F14 - $F15; $G1 = $F1 + $F9 + $F10 - $F12 - $F13 - $F14 - $F15; $G2 = $F2 + $F10 + $F11 - $F13 - $F14 - $F15; $G3 = $F3 - $F8 - $F9 + $F13 + 2 * $F11 + 2 * $F12; $G4 = $F4 - $F9 - $F10 + $F14 + 2 * $F12 + 2 * $F13; $G5 = $F5 - $F10 - $F11 + $F15 + 2 * $F13 + 2 * $F14; $G6 = $F6 - $F8 - $F9 + $F13 + 3 * $F14 + 3 * $F15; $G7 = $F7 + $F8 - $F10 - $F11 - $F12 - $F13 + 2 * $F15; $G8 = $F15
-        # pass G: 9 words
-        $H0 = $G0 + $G8 + $G9 - $G11 - $G12 - $G13 - $G14; $H1 = $G1 + $G9 + $G10 - $G12 - $G13 - $G14 - $G15; $H2 = $G2 + $G10 + $G11 - $G13 - $G14 - $G15; $H3 = $G3 - $G8 - $G9 + $G13 - $G15 + 2 * $G11 + 2 * $G12; $H4 = $G4 - $G9 - $G10 + $G14 + 2 * $G12 + 2 * $G13; $H5 = $G5 - $G10 - $G11 + $G15 + 2 * $G13 + 2 * $G14; $H6 = $G6 - $G8 - $G9 + $G13 + 3 * $G14 + 2 * $G15; $H7 = $G7 + $G8 - $G10 - $G11 - $G12 - $G13 + 3 * $G15
-        # pass H: 8 words
-        # after the folds every |H_j| < 461894400 * 2^32.
+        $H0 = $u0 + $u8 + $u9 - $u11 - $u12 - $u13 - $u14
+        $H1 = $u1 + $u9 + $u10 - $u12 - $u13 - $u14 - $u15
+        $H2 = $u2 + $u10 + $u11 - $u13 - $u14 - $u15
+        $H3 = $u3 - $u8 - $u9 + $u13 - $u15 + 2 * $u11 + 2 * $u12
+        $H4 = $u4 - $u9 - $u10 + $u14 + 2 * $u12 + 2 * $u13
+        $H5 = $u5 - $u10 - $u11 + $u15 + 2 * $u13 + 2 * $u14
+        $H6 = $u6 - $u8 - $u9 + $u13 + 3 * $u14 + 2 * $u15
+        $H7 = $u7 + $u8 - $u10 - $u11 - $u12 - $u13 + 3 * $u15
+        # after the fold every |H_j| < 9 * 2^32.
         # v = H_j + BIAS + carry_in: the bias keeps v non-negative (so the quotient is an
         # exact integer); limb 7's carry is the top word c.
-        $m64 = [int64]4294967295; $p64 = [int64]4294967296; $bi = [int64]4611686018427387904; $c = [int64]0
+        $m64 = [int64]4294967295; $p64 = [int64]4294967296; $bi = [int64]137438953472; $c = [int64]0
         $v = $H0 + $bi; $r[0] = [uint32]($v -band $m64); $q = $v % $p64; $c = ($v - $q) / $p64
         $v = $H1 + $bi + $c; $r[1] = [uint32]($v -band $m64); $q = $v % $p64; $c = ($v - $q) / $p64
         $v = $H2 + $bi + $c; $r[2] = [uint32]($v -band $m64); $q = $v % $p64; $c = ($v - $q) / $p64
@@ -844,7 +838,7 @@
         $v = $H5 + $bi + $c; $r[5] = [uint32]($v -band $m64); $q = $v % $p64; $c = ($v - $q) / $p64
         $v = $H6 + $bi + $c; $r[6] = [uint32]($v -band $m64); $q = $v % $p64; $c = ($v - $q) / $p64
         $v = $H7 + $bi + $c; $r[7] = [uint32]($v -band $m64); $q = $v % $p64; $c = ($v - $q) / $p64
-        # r = R + c * K (c < 2^31, K < 2^225)
+        # r = R + c * K (c < 2^6, K < 2^225)
         $cy = [uint64]0
         for ($i = 0; $i -lt 8; $i++) {
             $t = [uint64]$r[$i] + ([uint64]$fK[$i] * [uint64]$c) + $cy

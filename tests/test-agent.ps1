@@ -32,7 +32,10 @@ $ErrorActionPreference = 'Stop'
 # the run started from the plain build is read here, before that assignment.
 $plainBuild = ($Master -eq '')
 
-$repo = Split-Path -Parent $PSScriptRoot
+# The folder of the tests: PSScriptRoot is empty on 2.0 outside a module, the script's own
+# path is not. Read once, here - inside a function $MyInvocation names the function.
+$testsDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repo = Split-Path -Parent $testsDir
 if ($Master -eq '' -and -not $SkipBuild) { $null = & (Join-Path $repo 'build.ps1') }
 $psExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
 if ($X86) { $psExe = Join-Path $env:WINDIR 'SysWOW64\WindowsPowerShell\v1.0\powershell.exe' }
@@ -59,12 +62,7 @@ $text = $agentSource + "`r`n" + ('Write-Output ("result: " + (' + $entry + '))')
 [IO.File]::WriteAllText($master, $text, (New-Object 'Text.UTF8Encoding' $true))
 Assert-True ($text.Length -gt 100000) ('the master carries the agent (' + [Math]::Round($text.Length / 1024) + ' KiB)')
 # the master must parse before anything runs (an obfuscated build that does not is a dead payload)
-$parseErrors = $null
-[System.Management.Automation.Language.Parser]::ParseFile($master, [ref]$null, [ref]$parseErrors) | Out-Null
-if ($parseErrors -and $parseErrors.Count -gt 0) {
-    $parseErrors | Select-Object -First 5 | ForEach-Object { Write-Host ("PARSE ERROR line {0}: {1}" -f $_.Extent.StartLineNumber, $_.Message) }
-    throw "FAIL: the master does not parse ($($parseErrors.Count) errors)"
-}
+Assert-FileParses $master 'the master'
 Write-Host 'ok   the master parses'
 
 # The dial-order master: the agent text with its edge list on the peer's loopback addresses
@@ -87,7 +85,7 @@ function Run-Scenario([string]$scenario) {
     $wd = Join-Path $work $scenario
     $null = New-Item -ItemType Directory -Force $wd
     $report = Join-Path $wd 'report.json'
-    $hub = Start-LoopbackPeer (Join-Path $PSScriptRoot 'hubpeer.py') $report @((Join-Path $wd 'files'), $scenario, $report) 30 "[$scenario] "
+    $hub = Start-LoopbackPeer (Join-Path $testsDir 'hubpeer.py') $report @((Join-Path $wd 'files'), $scenario, $report) 30 "[$scenario] "
     $port = $hub.port
     Write-Host "       hubpeer.py listens on port $port"
     $env:W_URL = "ws://127.0.0.1:$port/"
@@ -125,7 +123,7 @@ function Run-Handover {
     $wd = Join-Path $work 'handover'
     $null = New-Item -ItemType Directory -Force $wd
     $report = Join-Path $wd 'report.json'
-    $hub = Start-LoopbackPeer (Join-Path $PSScriptRoot 'hubpeer.py') $report @((Join-Path $wd 'files'), 'handover', $report) 30 '[handover] '
+    $hub = Start-LoopbackPeer (Join-Path $testsDir 'hubpeer.py') $report @((Join-Path $wd 'files'), 'handover', $report) 30 '[handover] '
     Write-Host "       hubpeer.py listens on port $($hub.port)"
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $psExe
@@ -141,21 +139,26 @@ function Run-Handover {
     $started = $false
     try {
         $started = $proc.Start()
-        # drained as they come: a full pipe would hold the agent back
-        $stdout = $proc.StandardOutput.ReadToEndAsync()
-        $stderr = $proc.StandardError.ReadToEndAsync()
+        # drained as they come: a full pipe would hold the agent back. ReadToEndAsync is
+        # .NET 4.5+; on an older runtime the pipes are read once the process was ended -
+        # they are asserted empty here, so nothing is ever there to fill them
+        $hasAsync = [bool](@([System.IO.StreamReader].GetMethods() | Where-Object { $_.Name -eq 'ReadToEndAsync' }).Count)
+        if ($hasAsync) { $stdout = $proc.StandardOutput.ReadToEndAsync(); $stderr = $proc.StandardError.ReadToEndAsync() }
         $finished = $hub.proc.WaitForExit(120000)
         $rep = $null
         if ($finished -and [IO.File]::Exists($report)) { $rep = [IO.File]::ReadAllText($report) | ConvertFrom-Json }
         if ($rep) { foreach ($l in $rep.log) { Write-Host "       $l" } }
         $alive = -not $proc.HasExited
         if ($alive) { $proc.Kill(); $null = $proc.WaitForExit(10000) }
+        $outText = ''; $errText = ''
+        if ($hasAsync) { $outText = $stdout.Result; $errText = $stderr.Result }
+        else { $outText = $proc.StandardOutput.ReadToEnd(); $errText = $proc.StandardError.ReadToEnd() }
         if (-not $finished) { throw 'FAIL: [handover] the hub peer did not finish within 120 s' }
         Assert-True ([bool]$rep) '[handover] the hub peer wrote its report'
         Assert-True $alive '[handover] the agent process is still alive after the upgrade - the staged image holds its thread (it never returns)'
         Assert-Eq (@($rep.errors) -join '; ') '' '[handover] the hub saw what it expected'
-        Assert-Eq $stdout.Result.Trim() '' '[handover] the release agent printed nothing on stdout'
-        Assert-Eq $stderr.Result.Trim() '' '[handover] the release agent printed nothing on stderr'
+        Assert-Eq $outText.Trim() '' '[handover] the release agent printed nothing on stdout'
+        Assert-Eq $errText.Trim() '' '[handover] the release agent printed nothing on stderr'
         Write-Host "       hub: $($rep.connections) connection(s), first after $($rep.seconds_to_connect) s"
     } finally {
         if ($started -and -not $proc.HasExited) { try { $proc.Kill() } catch { }; try { $null = $proc.WaitForExit(10000) } catch { } }
@@ -175,7 +178,7 @@ function Run-EdgeScenario([string]$scenario) {
     $wd = Join-Path $work ('edge-' + $scenario)
     $null = New-Item -ItemType Directory -Force $wd
     $report = Join-Path $wd 'report.jsonl'
-    $peer = Start-LoopbackPeer (Join-Path $PSScriptRoot 'dialpeer.py') $report @($scenario, $report) 30 "[edge-$scenario] "
+    $peer = Start-LoopbackPeer (Join-Path $testsDir 'dialpeer.py') $report @($scenario, $report) 30 "[edge-$scenario] "
     $marker = Get-DialAskMarker
     Remove-Item $marker -ErrorAction SilentlyContinue
     Write-Host "       dialpeer.py listens on port $($peer.port)"

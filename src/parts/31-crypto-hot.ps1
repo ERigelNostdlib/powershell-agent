@@ -725,6 +725,10 @@
     # x^8 = x^7 - x^6 - x^3 + 1 (mod p), x = 2^32, applied as ONE map over the 16
     # product words in signed 64-bit accumulators, then the bias/carry that makes the
     # fold unsigned again.
+    # The product words take their low 32 bits by REMAINDER, never by mask: a partial
+    # sum here is a full 64-bit value, and PowerShell 2.0's -band is signed 64-bit
+    # only - it throws on 2^63 or more. The remainder costs the same on every version.
+    # The tail's masks stay: its sums are small (c < 2^6 there).
     function F-Mul([uint32[]]$a, [uint32[]]$b, [uint32[]]$r) {
         $m = [uint64]4294967295; $p = [uint64]4294967296; $c = [uint64]0
         $a0 = [uint64]$a[0]; $b0 = [uint64]$b[0]
@@ -735,84 +739,84 @@
         $a5 = [uint64]$a[5]; $b5 = [uint64]$b[5]
         $a6 = [uint64]$a[6]; $b6 = [uint64]$b[6]
         $a7 = [uint64]$a[7]; $b7 = [uint64]$b[7]
-        $t = $a0 * $b0 + $c; $r0 = $t -band $m; $c = ($t - $r0) / $p
-        $t = $a0 * $b1 + $c; $r1 = $t -band $m; $c = ($t - $r1) / $p
-        $t = $a0 * $b2 + $c; $r2 = $t -band $m; $c = ($t - $r2) / $p
-        $t = $a0 * $b3 + $c; $r3 = $t -band $m; $c = ($t - $r3) / $p
-        $t = $a0 * $b4 + $c; $r4 = $t -band $m; $c = ($t - $r4) / $p
-        $t = $a0 * $b5 + $c; $r5 = $t -band $m; $c = ($t - $r5) / $p
-        $t = $a0 * $b6 + $c; $r6 = $t -band $m; $c = ($t - $r6) / $p
-        $t = $a0 * $b7 + $c; $r7 = $t -band $m; $c = ($t - $r7) / $p
+        $t = $a0 * $b0 + $c; $r0 = $t % $p; $c = ($t - $r0) / $p
+        $t = $a0 * $b1 + $c; $r1 = $t % $p; $c = ($t - $r1) / $p
+        $t = $a0 * $b2 + $c; $r2 = $t % $p; $c = ($t - $r2) / $p
+        $t = $a0 * $b3 + $c; $r3 = $t % $p; $c = ($t - $r3) / $p
+        $t = $a0 * $b4 + $c; $r4 = $t % $p; $c = ($t - $r4) / $p
+        $t = $a0 * $b5 + $c; $r5 = $t % $p; $c = ($t - $r5) / $p
+        $t = $a0 * $b6 + $c; $r6 = $t % $p; $c = ($t - $r6) / $p
+        $t = $a0 * $b7 + $c; $r7 = $t % $p; $c = ($t - $r7) / $p
         $r8 = $c
         $c = [uint64]0
-        $t = $r1 + $a1 * $b0 + $c; $r1 = $t -band $m; $c = ($t - $r1) / $p
-        $t = $r2 + $a1 * $b1 + $c; $r2 = $t -band $m; $c = ($t - $r2) / $p
-        $t = $r3 + $a1 * $b2 + $c; $r3 = $t -band $m; $c = ($t - $r3) / $p
-        $t = $r4 + $a1 * $b3 + $c; $r4 = $t -band $m; $c = ($t - $r4) / $p
-        $t = $r5 + $a1 * $b4 + $c; $r5 = $t -band $m; $c = ($t - $r5) / $p
-        $t = $r6 + $a1 * $b5 + $c; $r6 = $t -band $m; $c = ($t - $r6) / $p
-        $t = $r7 + $a1 * $b6 + $c; $r7 = $t -band $m; $c = ($t - $r7) / $p
-        $t = $r8 + $a1 * $b7 + $c; $r8 = $t -band $m; $c = ($t - $r8) / $p
+        $t = $r1 + $a1 * $b0 + $c; $r1 = $t % $p; $c = ($t - $r1) / $p
+        $t = $r2 + $a1 * $b1 + $c; $r2 = $t % $p; $c = ($t - $r2) / $p
+        $t = $r3 + $a1 * $b2 + $c; $r3 = $t % $p; $c = ($t - $r3) / $p
+        $t = $r4 + $a1 * $b3 + $c; $r4 = $t % $p; $c = ($t - $r4) / $p
+        $t = $r5 + $a1 * $b4 + $c; $r5 = $t % $p; $c = ($t - $r5) / $p
+        $t = $r6 + $a1 * $b5 + $c; $r6 = $t % $p; $c = ($t - $r6) / $p
+        $t = $r7 + $a1 * $b6 + $c; $r7 = $t % $p; $c = ($t - $r7) / $p
+        $t = $r8 + $a1 * $b7 + $c; $r8 = $t % $p; $c = ($t - $r8) / $p
         $r9 = $c
         $c = [uint64]0
-        $t = $r2 + $a2 * $b0 + $c; $r2 = $t -band $m; $c = ($t - $r2) / $p
-        $t = $r3 + $a2 * $b1 + $c; $r3 = $t -band $m; $c = ($t - $r3) / $p
-        $t = $r4 + $a2 * $b2 + $c; $r4 = $t -band $m; $c = ($t - $r4) / $p
-        $t = $r5 + $a2 * $b3 + $c; $r5 = $t -band $m; $c = ($t - $r5) / $p
-        $t = $r6 + $a2 * $b4 + $c; $r6 = $t -band $m; $c = ($t - $r6) / $p
-        $t = $r7 + $a2 * $b5 + $c; $r7 = $t -band $m; $c = ($t - $r7) / $p
-        $t = $r8 + $a2 * $b6 + $c; $r8 = $t -band $m; $c = ($t - $r8) / $p
-        $t = $r9 + $a2 * $b7 + $c; $r9 = $t -band $m; $c = ($t - $r9) / $p
+        $t = $r2 + $a2 * $b0 + $c; $r2 = $t % $p; $c = ($t - $r2) / $p
+        $t = $r3 + $a2 * $b1 + $c; $r3 = $t % $p; $c = ($t - $r3) / $p
+        $t = $r4 + $a2 * $b2 + $c; $r4 = $t % $p; $c = ($t - $r4) / $p
+        $t = $r5 + $a2 * $b3 + $c; $r5 = $t % $p; $c = ($t - $r5) / $p
+        $t = $r6 + $a2 * $b4 + $c; $r6 = $t % $p; $c = ($t - $r6) / $p
+        $t = $r7 + $a2 * $b5 + $c; $r7 = $t % $p; $c = ($t - $r7) / $p
+        $t = $r8 + $a2 * $b6 + $c; $r8 = $t % $p; $c = ($t - $r8) / $p
+        $t = $r9 + $a2 * $b7 + $c; $r9 = $t % $p; $c = ($t - $r9) / $p
         $r10 = $c
         $c = [uint64]0
-        $t = $r3 + $a3 * $b0 + $c; $r3 = $t -band $m; $c = ($t - $r3) / $p
-        $t = $r4 + $a3 * $b1 + $c; $r4 = $t -band $m; $c = ($t - $r4) / $p
-        $t = $r5 + $a3 * $b2 + $c; $r5 = $t -band $m; $c = ($t - $r5) / $p
-        $t = $r6 + $a3 * $b3 + $c; $r6 = $t -band $m; $c = ($t - $r6) / $p
-        $t = $r7 + $a3 * $b4 + $c; $r7 = $t -band $m; $c = ($t - $r7) / $p
-        $t = $r8 + $a3 * $b5 + $c; $r8 = $t -band $m; $c = ($t - $r8) / $p
-        $t = $r9 + $a3 * $b6 + $c; $r9 = $t -band $m; $c = ($t - $r9) / $p
-        $t = $r10 + $a3 * $b7 + $c; $r10 = $t -band $m; $c = ($t - $r10) / $p
+        $t = $r3 + $a3 * $b0 + $c; $r3 = $t % $p; $c = ($t - $r3) / $p
+        $t = $r4 + $a3 * $b1 + $c; $r4 = $t % $p; $c = ($t - $r4) / $p
+        $t = $r5 + $a3 * $b2 + $c; $r5 = $t % $p; $c = ($t - $r5) / $p
+        $t = $r6 + $a3 * $b3 + $c; $r6 = $t % $p; $c = ($t - $r6) / $p
+        $t = $r7 + $a3 * $b4 + $c; $r7 = $t % $p; $c = ($t - $r7) / $p
+        $t = $r8 + $a3 * $b5 + $c; $r8 = $t % $p; $c = ($t - $r8) / $p
+        $t = $r9 + $a3 * $b6 + $c; $r9 = $t % $p; $c = ($t - $r9) / $p
+        $t = $r10 + $a3 * $b7 + $c; $r10 = $t % $p; $c = ($t - $r10) / $p
         $r11 = $c
         $c = [uint64]0
-        $t = $r4 + $a4 * $b0 + $c; $r4 = $t -band $m; $c = ($t - $r4) / $p
-        $t = $r5 + $a4 * $b1 + $c; $r5 = $t -band $m; $c = ($t - $r5) / $p
-        $t = $r6 + $a4 * $b2 + $c; $r6 = $t -band $m; $c = ($t - $r6) / $p
-        $t = $r7 + $a4 * $b3 + $c; $r7 = $t -band $m; $c = ($t - $r7) / $p
-        $t = $r8 + $a4 * $b4 + $c; $r8 = $t -band $m; $c = ($t - $r8) / $p
-        $t = $r9 + $a4 * $b5 + $c; $r9 = $t -band $m; $c = ($t - $r9) / $p
-        $t = $r10 + $a4 * $b6 + $c; $r10 = $t -band $m; $c = ($t - $r10) / $p
-        $t = $r11 + $a4 * $b7 + $c; $r11 = $t -band $m; $c = ($t - $r11) / $p
+        $t = $r4 + $a4 * $b0 + $c; $r4 = $t % $p; $c = ($t - $r4) / $p
+        $t = $r5 + $a4 * $b1 + $c; $r5 = $t % $p; $c = ($t - $r5) / $p
+        $t = $r6 + $a4 * $b2 + $c; $r6 = $t % $p; $c = ($t - $r6) / $p
+        $t = $r7 + $a4 * $b3 + $c; $r7 = $t % $p; $c = ($t - $r7) / $p
+        $t = $r8 + $a4 * $b4 + $c; $r8 = $t % $p; $c = ($t - $r8) / $p
+        $t = $r9 + $a4 * $b5 + $c; $r9 = $t % $p; $c = ($t - $r9) / $p
+        $t = $r10 + $a4 * $b6 + $c; $r10 = $t % $p; $c = ($t - $r10) / $p
+        $t = $r11 + $a4 * $b7 + $c; $r11 = $t % $p; $c = ($t - $r11) / $p
         $r12 = $c
         $c = [uint64]0
-        $t = $r5 + $a5 * $b0 + $c; $r5 = $t -band $m; $c = ($t - $r5) / $p
-        $t = $r6 + $a5 * $b1 + $c; $r6 = $t -band $m; $c = ($t - $r6) / $p
-        $t = $r7 + $a5 * $b2 + $c; $r7 = $t -band $m; $c = ($t - $r7) / $p
-        $t = $r8 + $a5 * $b3 + $c; $r8 = $t -band $m; $c = ($t - $r8) / $p
-        $t = $r9 + $a5 * $b4 + $c; $r9 = $t -band $m; $c = ($t - $r9) / $p
-        $t = $r10 + $a5 * $b5 + $c; $r10 = $t -band $m; $c = ($t - $r10) / $p
-        $t = $r11 + $a5 * $b6 + $c; $r11 = $t -band $m; $c = ($t - $r11) / $p
-        $t = $r12 + $a5 * $b7 + $c; $r12 = $t -band $m; $c = ($t - $r12) / $p
+        $t = $r5 + $a5 * $b0 + $c; $r5 = $t % $p; $c = ($t - $r5) / $p
+        $t = $r6 + $a5 * $b1 + $c; $r6 = $t % $p; $c = ($t - $r6) / $p
+        $t = $r7 + $a5 * $b2 + $c; $r7 = $t % $p; $c = ($t - $r7) / $p
+        $t = $r8 + $a5 * $b3 + $c; $r8 = $t % $p; $c = ($t - $r8) / $p
+        $t = $r9 + $a5 * $b4 + $c; $r9 = $t % $p; $c = ($t - $r9) / $p
+        $t = $r10 + $a5 * $b5 + $c; $r10 = $t % $p; $c = ($t - $r10) / $p
+        $t = $r11 + $a5 * $b6 + $c; $r11 = $t % $p; $c = ($t - $r11) / $p
+        $t = $r12 + $a5 * $b7 + $c; $r12 = $t % $p; $c = ($t - $r12) / $p
         $r13 = $c
         $c = [uint64]0
-        $t = $r6 + $a6 * $b0 + $c; $r6 = $t -band $m; $c = ($t - $r6) / $p
-        $t = $r7 + $a6 * $b1 + $c; $r7 = $t -band $m; $c = ($t - $r7) / $p
-        $t = $r8 + $a6 * $b2 + $c; $r8 = $t -band $m; $c = ($t - $r8) / $p
-        $t = $r9 + $a6 * $b3 + $c; $r9 = $t -band $m; $c = ($t - $r9) / $p
-        $t = $r10 + $a6 * $b4 + $c; $r10 = $t -band $m; $c = ($t - $r10) / $p
-        $t = $r11 + $a6 * $b5 + $c; $r11 = $t -band $m; $c = ($t - $r11) / $p
-        $t = $r12 + $a6 * $b6 + $c; $r12 = $t -band $m; $c = ($t - $r12) / $p
-        $t = $r13 + $a6 * $b7 + $c; $r13 = $t -band $m; $c = ($t - $r13) / $p
+        $t = $r6 + $a6 * $b0 + $c; $r6 = $t % $p; $c = ($t - $r6) / $p
+        $t = $r7 + $a6 * $b1 + $c; $r7 = $t % $p; $c = ($t - $r7) / $p
+        $t = $r8 + $a6 * $b2 + $c; $r8 = $t % $p; $c = ($t - $r8) / $p
+        $t = $r9 + $a6 * $b3 + $c; $r9 = $t % $p; $c = ($t - $r9) / $p
+        $t = $r10 + $a6 * $b4 + $c; $r10 = $t % $p; $c = ($t - $r10) / $p
+        $t = $r11 + $a6 * $b5 + $c; $r11 = $t % $p; $c = ($t - $r11) / $p
+        $t = $r12 + $a6 * $b6 + $c; $r12 = $t % $p; $c = ($t - $r12) / $p
+        $t = $r13 + $a6 * $b7 + $c; $r13 = $t % $p; $c = ($t - $r13) / $p
         $r14 = $c
         $c = [uint64]0
-        $t = $r7 + $a7 * $b0 + $c; $r7 = $t -band $m; $c = ($t - $r7) / $p
-        $t = $r8 + $a7 * $b1 + $c; $r8 = $t -band $m; $c = ($t - $r8) / $p
-        $t = $r9 + $a7 * $b2 + $c; $r9 = $t -band $m; $c = ($t - $r9) / $p
-        $t = $r10 + $a7 * $b3 + $c; $r10 = $t -band $m; $c = ($t - $r10) / $p
-        $t = $r11 + $a7 * $b4 + $c; $r11 = $t -band $m; $c = ($t - $r11) / $p
-        $t = $r12 + $a7 * $b5 + $c; $r12 = $t -band $m; $c = ($t - $r12) / $p
-        $t = $r13 + $a7 * $b6 + $c; $r13 = $t -band $m; $c = ($t - $r13) / $p
-        $t = $r14 + $a7 * $b7 + $c; $r14 = $t -band $m; $c = ($t - $r14) / $p
+        $t = $r7 + $a7 * $b0 + $c; $r7 = $t % $p; $c = ($t - $r7) / $p
+        $t = $r8 + $a7 * $b1 + $c; $r8 = $t % $p; $c = ($t - $r8) / $p
+        $t = $r9 + $a7 * $b2 + $c; $r9 = $t % $p; $c = ($t - $r9) / $p
+        $t = $r10 + $a7 * $b3 + $c; $r10 = $t % $p; $c = ($t - $r10) / $p
+        $t = $r11 + $a7 * $b4 + $c; $r11 = $t % $p; $c = ($t - $r11) / $p
+        $t = $r12 + $a7 * $b5 + $c; $r12 = $t % $p; $c = ($t - $r12) / $p
+        $t = $r13 + $a7 * $b6 + $c; $r13 = $t % $p; $c = ($t - $r13) / $p
+        $t = $r14 + $a7 * $b7 + $c; $r14 = $t % $p; $c = ($t - $r14) / $p
         $r15 = $c
         # the fold, straight from the product's 16 words: each result word H_j is one
         # signed combination of them. Derived and verified by tools/gen_crypto_hot.py,

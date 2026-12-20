@@ -207,6 +207,36 @@ open must be gone — then `'fail'`), sends Exit, refuses an upgrade, and sends 
 UpgradeNative whose image is two bytes that loop forever — the agent must answer status 0 and
 then nothing: the hand-off to the staged image is what the test proves, in both bitnesses.
 
+**Windows PowerShell 2.0.** The same eight files run on the in-box host of Windows 7, in
+both bitnesses, on a stock Windows 7 machine (no .NET 4): no CI runner has that engine, so it
+is a machine kept for the purpose. `test-net.ps1` and `test-agent.ps1` want their Python
+peers on that machine's PATH, and a portable interpreter beside the tree is enough — the
+embeddable package of Python 3.7 with the Universal C Runtime's redistributable DLLs next to
+it (a stock Windows 7 has neither; Python 3.8 and newer load no extension module there
+without update KB2533623).
+
+The 2.0 engine has three habits the source keeps to, and the suites hold it to them:
+
+- **A function's result is wrapped in a PSObject**, and the binder behind a reflection call
+  refuses a wrapped argument (a cast at the call site covers a variable, not a result passed
+  straight in). `Bare-Args` strips the wrappers inside the three reflection helpers, switched on
+  by the engine's version — on 3.0+ nothing is wrapped and nothing runs. `test-kernel.ps1`
+  reproduces the refusal with a hand-wrapped value and shows the switch letting it through.
+- **Passing an array to a function costs by the array's size** (tens of nanoseconds an element,
+  nothing on 3.0+). No helper is called per element of a large buffer: the export table reads
+  its 60 KB buffer in place (a helper per name over that buffer is half a minute before the
+  first dial).
+- **`-band` / `-bor` / `-bxor` are signed 64-bit only** and throw on an operand of 2^63 or more
+  (there are no `-shl` / `-shr` at all). The multiply takes its product words by remainder,
+  never by mask; `test-crypto.ps1` holds the generated file to it. The remainder costs the
+  same as the mask on 5.1.
+
+Every ntdll export the agent binds has to exist on every supported Windows **and be called**:
+a missing one throws and ends the agent before its first dial. `RtlGetNtSystemRoot`, for one,
+is Windows 8 and newer, so it is not bound — the Windows directory is read from the PEB's
+environment. `test-kernel.ps1` checks each binding against both, and the volume serial is
+read with the listing's own rights, so a user who may only read a drive still gets it.
+
 `test-crypto.ps1` pins the curve arithmetic three ways: the field add and subtract against a
 loop-based reference in every aliasing; the scalar multiplication against published values,
 against a plain-Python curve for scalars that exercise every window shape, and against a
@@ -290,6 +320,16 @@ costs about **650 entries a second**, page by page — a page is cut at 5 s of r
 holds about 3000 entries and the folder reaches the panel a few seconds at a time, where one
 reply holding all of it could not arrive inside the panel's reply budget. A loopback `ws://`
 listener skips all of it: no address list, no lookup, no handshake.
+
+**Windows PowerShell 2.0 is slower still** — about two and a half to three times 5.1 on the
+same processor: a whole TLS 1.3 handshake about **6.3 s** against about 2.2 s, and about
+**3.2 s** of silence at the edge against about 1.3 s, the same in both bitnesses. Measured on a
+stock Windows 7 VM (unpinned, on this box's processor), where the agent comes up in about
+**1 s** and the first dial of a named `wss://` listener takes about **56 s** where every edge
+address refuses the name (five handshakes, the two lookups, the one that connects). Against the
+edge's fifteen seconds that lets a Windows 7 target be at most about four times slower than
+this machine; an old one is not. The screen layer is not the problem there: the difference of a
+still full-size frame costs **2 ms** on 2.0 as on 5.1.
 
 A screenshot of a 2560×1440 display costs about **25 ms** to capture and **20 ms** to encode
 at quality 75 (150–600 KB; up to about 3 MB at the maximum quality on busy content). The

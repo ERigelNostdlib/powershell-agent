@@ -29,6 +29,16 @@ function Assert-Hex([byte[]]$got, [string]$want, [string]$what) {
 }
 function Assert-Eq($a, $b, [string]$what) { if ($a -ne $b) { throw "FAIL: $what ($a vs $b)" }; Write-Host "ok   $what" }
 
+# The generated multiply takes its product words by remainder, never by mask: a partial sum
+# there is a full 64-bit value, and PowerShell 2.0's -band is signed 64-bit only - it throws on
+# 2^63 or more, which is where the agent's first dial on a stock Windows 7 died. The file is
+# generated (tools/gen_crypto_hot.py); this holds it to the remainder.
+$hotText = [IO.File]::ReadAllText((Join-Path $script:PartsDir '31-crypto-hot.ps1'))
+$productMasks = [regex]::Matches($hotText, '\$t = [^\r\n]*\* \$b\d[^\r\n]*-band')
+Assert-Eq $productMasks.Count 0 'no product line of the generated multiply masks its sum (2.0''s -band throws on 2^63 or more)'
+$productLines = [regex]::Matches($hotText, '\$t = [^\r\n]*\* \$b\d[^\r\n]*% \$p')
+Assert-Eq $productLines.Count 64 'the generated multiply takes its 64 product words by remainder'
+
 # ── ChaCha20 block (RFC 8439 2.3.2) ──
 $key = New-Object 'byte[]' 32
 for ($i = 0; $i -lt 32; $i++) { $key[$i] = [byte]$i }
@@ -124,7 +134,7 @@ $lab = HkdfLabel (Hex2Bytes '33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b
 Assert-Eq $lab.Length 32 'HKDF-Expand-Label yields the requested length'
 
 # ── secp256r1 field arithmetic ──
-function Lims([string]$hex) { return (F-FromBE (Hex2Bytes $hex.PadLeft(64, '0')) 0) }
+function Lims([string]$hex) { $f = F-FromBE (Hex2Bytes $hex.PadLeft(64, '0')) 0; return ,$f }
 function FLim([uint32[]]$a) {
     $b = New-Object 'byte[]' 32
     for ($i = 0; $i -lt 8; $i++) {
@@ -200,11 +210,12 @@ function Ref-Sub($a, $b, $r) {
 function Same-F($a, $b) { for ($i = 0; $i -lt 8; $i++) { if ($a[$i] -ne $b[$i]) { return $false } }; return $true }
 function Snap-P($P) { return ,@((F-Clone $P[0]), (F-Clone $P[1]), (F-Clone $P[2])) }
 function Same-P($A, $B) { for ($c = 0; $c -lt 3; $c++) { if (-not (Same-F $A[$c] $B[$c])) { return $false } }; return $true }
-$pairs = @()
+# a list object, not @() + += : on 2.0 that append flattens what it is given
+$pairs = New-Object 'System.Collections.ArrayList'
 for ($pi = 0; $pi -lt 1200; $pi++) {
     $x = F-FromBE (Rand-Bytes 32) 0
     $y = F-FromBE (Rand-Bytes 32) 0
-    $pairs += ,@($x, $y)
+    $null = $pairs.Add(@($x, $y))
 }
 # at the carries: the modulus and its neighbours, zero, and limbs full enough to make K's
 # carry (or borrow) ripple through the whole number
@@ -220,8 +231,11 @@ foreach ($line in @(
     'FFFFFFFEFFFFFFFFFFFFFFFF0000000000000000000000000000000000000001 0000000000000000000000000000000000000000000000000000000000000001',
     'FFFFFFFEFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF 0000000000000000000000000000000000000000000000000000000000000001')) {
     $p2 = $line.Split(' ')
-    $pairs += ,@((Lims $p2[0]), (Lims $p2[1]))
-    $pairs += ,@((Lims $p2[1]), (Lims $p2[0]))
+    # the operands through variables: a function result inside an array literal
+    # arrives as a plain object array on 2.0
+    $ca = Lims $p2[0]; $cb = Lims $p2[1]
+    $null = $pairs.Add(@($ca, $cb))
+    $null = $pairs.Add(@($cb, $ca))
 }
 $bad = 0
 foreach ($pr in $pairs) {
@@ -532,7 +546,8 @@ foreach ($hex in @('DEADBEEFCAFEBABE0123456789ABCDEF00112233445566778899AABBCCDD
     '8888888888888888888888888888888888888888888888888888888888888888')) {
     # the bits, top first
     $bit = New-Object 'int[]' 256
-    for ($i = 0; $i -lt 256; $i++) { $bit[$i] = ([Convert]::ToInt32($hex[($i -shr 2)], 16) -shr (3 - ($i -band 3))) -band 1 }
+    # no shift operators on 2.0: the nibble's index and the bit's place are divisions by powers of two
+    for ($i = 0; $i -lt 256; $i++) { $bit[$i] = [int][Math]::Floor([Convert]::ToInt32($hex[[int][Math]::Floor($i / 4)], 16) / [Math]::Pow(2, (3 - ($i -band 3)))) -band 1 }
     $ix = 0
     while ($ix -lt 256 -and $bit[$ix] -eq 0) { $ix++ }
     $dbls = 1; $adds = 7; $live = $false

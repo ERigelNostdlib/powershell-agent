@@ -322,6 +322,9 @@ function Test-Diff([int]$w, [int]$h, [int[]]$tiles, [string]$what, [switch]$Quic
     $size = $stride * $h
     $patterns = New-Object 'System.Collections.ArrayList'
     for ($t = 0; $t -lt 16; $t++) { $null = $patterns.Add((Base-Row $w $t)) }
+    # The managed twins are filled by copies made IN PLACE: on 2.0 a function call
+    # costs by the size of the array handed to it - a display-sized frame is close to
+    # a second a call, twice a row.
     $prev = MemAlloc $size
     $cur = MemAlloc $size
     $mPrev = New-Object 'byte[]' $size
@@ -330,8 +333,8 @@ function Test-Diff([int]$w, [int]$h, [int[]]$tiles, [string]$what, [switch]$Quic
         $row = $patterns[($y % 16)]
         MemWrBytes $prev ($y * $stride) $row
         MemWrBytes $cur ($y * $stride) $row
-        CopyBytes $row 0 $mPrev ($y * $stride) $rowBytes
-        CopyBytes $row 0 $mCur ($y * $stride) $rowBytes
+        [Array]::Copy($row, 0, $mPrev, ($y * $stride), $rowBytes)
+        [Array]::Copy($row, 0, $mCur, ($y * $stride), $rowBytes)
     }
     foreach ($t in $tiles) {
         $c0 = [int][Math]::Floor($t / 100)
@@ -349,7 +352,7 @@ function Test-Diff([int]$w, [int]$h, [int[]]$tiles, [string]$what, [switch]$Quic
         for ($py = $y0; $py -lt ($y0 + $th); $py++) {
             if ((($py - $y0) % 64) -eq 63) { continue }
             MemWrBytes $cur (($py * $stride) + ($x0 * 3)) $patch
-            CopyBytes $patch 0 $mCur (($py * $stride) + ($x0 * 3)) ($tw * 3)
+            [Array]::Copy($patch, 0, $mCur, (($py * $stride) + ($x0 * 3)), ($tw * 3))
         }
     }
     foreach ($e in $extra) {
@@ -360,7 +363,7 @@ function Test-Diff([int]$w, [int]$h, [int[]]$tiles, [string]$what, [switch]$Quic
         for ($px = 0; $px -lt $tw; $px++) { $patch[($px * 3)] = [byte](7 + $px); $patch[($px * 3 + 1)] = [byte](150 - $px); $patch[($px * 3 + 2)] = [byte](($px + 60) % 251) }
         for ($py = ([int]$e.b * 64) + [int]$e.from; $py -le (([int]$e.b * 64) + [int]$e.to); $py++) {
             MemWrBytes $cur (($py * $stride) + ($x0 * 3)) $patch
-            CopyBytes $patch 0 $mCur (($py * $stride) + ($x0 * 3)) ($tw * 3)
+            [Array]::Copy($patch, 0, $mCur, (($py * $stride) + ($x0 * 3)), ($tw * 3))
         }
     }
     if ($Pad) {
@@ -388,7 +391,7 @@ function Test-Diff([int]$w, [int]$h, [int[]]$tiles, [string]$what, [switch]$Quic
         for ($py = $r.y; $py -lt ($r.y + $r.h); $py++) {
             $o = ($py * $stride) + ($r.x * 3)
             $n = $r.w * 3
-            CopyBytes $mCur $o $canvas $o $n
+            [Array]::Copy($mCur, $o, $canvas, $o, $n)
             $cx = 0
             while ($cx -lt $n) { if ($mCur[($o + $cx)] -ne $mPrev[($o + $cx)]) { $changed++ }; $cx++ }
             $sent += $n

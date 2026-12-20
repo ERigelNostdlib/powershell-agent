@@ -96,7 +96,7 @@ $isWow = (RdPtr $wow 0) -ne [IntPtr]::Zero
 $procInfo = Get-Process -Id $pid2 -ErrorAction Stop
 $bits = 32
 if ($is64) { $bits = 64 }
-$parentPid = [int](Get-CimInstance Win32_Process -Filter ('ProcessId=' + $pid2)).ParentProcessId
+$parentPid = [int](Get-WmiObject Win32_Process -Filter ('ProcessId=' + $pid2)).ParentProcessId
 Write-Host "     cmd.exe pid $pid2 ($($procInfo.ProcessName)), WOW64: $isWow, parent $parentPid (this test: $PID), started by a $bits-bit agent"
 Assert-Eq $procInfo.ProcessName 'cmd' 'the shell process is cmd.exe'
 Assert-Eq $parentPid $PID 'it was started by this process'
@@ -130,12 +130,18 @@ Assert-Like $res[0] "*PWD=$(($PWD.Path -replace '\[','`[' -replace '\]','`]'))*"
 # ── a non-ASCII round trip through the console code page ──
 $oem = Get-OemEncoding
 Write-Host "     console code page $($oem.CodePage): $($oem.EncodingName)"
-$ch = [string][char]0x00E9
-if (-not ($oem.GetBytes($ch) -join ',').StartsWith('63')) {
+# The character is one this code page holds EXACTLY: a code page may map a foreign letter
+# to a look-alike (866 maps e-acute to a plain e), which is no round trip.
+$ch = $null
+foreach ($c in [char]0x00E9, [char]0x0410, [char]0x00FC, [char]0x00E6) {
+    $b = $oem.GetBytes([string]$c)
+    if ($b.Length -eq 1 -and $oem.GetString($b) -eq [string]$c) { $ch = [string]$c; break }
+}
+if ($ch) {
     $null = Send $id "echo e$ch`r`n"
     $res = ReadUntil $id "*echo e$ch*e$ch*" 15000
-    Assert-Eq $res[1] $true "a character of the console code page round-trips (U+00E9)`n  got: $($res[0].Trim())"
-} else { Write-Host '     (U+00E9 is not in this console code page - round trip skipped)' }
+    Assert-Eq $res[1] $true "a character of the console code page round-trips (U+{0:X4})`n  got: $($res[0].Trim())" -f [int][char]$ch
+} else { Write-Host '     (none of the candidate characters is in this console code page - round trip skipped)' }
 
 # ── many lines, read in pieces (the decoder keeps split characters) ──
 $null = Send $id "for /L %i in (1,1,300) do @echo line-%i`r`n"
@@ -162,7 +168,7 @@ Assert-Eq (U32 $r 0) 0 'CloseShell (second): status 0'
 
 # ── no window on the desktop ──
 Start-Sleep -Milliseconds 400
-$family = @($pid2) + @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$pid2" | ForEach-Object { [int]$_.ProcessId })
+$family = @($pid2) + @(Get-WmiObject Win32_Process -Filter "ParentProcessId=$pid2" | ForEach-Object { [int]$_.ProcessId })
 $census = VisibleWindowsOf $family
 Write-Host "     visible top-level windows of the shell and its conhost: [$census]"
 Assert-Eq (ConsoleWindows $census) 0 'the shell has no console window (a console without a window)'
@@ -171,7 +177,7 @@ Assert-Eq ($census -like '*PseudoConsoleWindow*') $false 'no pseudo-console wind
 $null = Send $id "start /b cmd /c echo grandchild-said-hi`r`n"
 $res = ReadUntil $id '*echo grandchild-said-hi*grandchild-said-hi*' 20000
 Assert-Eq $res[1] $true "a grandchild started by the shell writes into the same pipe`n  got: $(($res[0].Trim() -replace "`r`n", ' | '))"
-$kids = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=$pid2" | ForEach-Object { [int]$_.ProcessId })
+$kids = @(Get-WmiObject Win32_Process -Filter "ParentProcessId=$pid2" | ForEach-Object { [int]$_.ProcessId })
 $census = VisibleWindowsOf (@($pid2) + $kids)
 Write-Host "     after the grandchild: [$census]"
 Assert-Eq (ConsoleWindows $census) 0 'neither has a grandchild'

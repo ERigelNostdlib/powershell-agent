@@ -10,7 +10,7 @@ $script:PartsDir = Join-Path (Split-Path -Parent (Split-Path -Parent $MyInvocati
 function Get-PartPaths([string[]]$names) {
     if (-not $names -or $names.Count -eq 0) {
         $names = @()
-        foreach ($f in ([IO.File]::GetFiles($script:PartsDir, '*.ps1') | Sort-Object { [IO.Path]::GetFileName($_) })) { $names += (Split-Path -Leaf $f) }
+        foreach ($f in ([IO.Directory]::GetFiles($script:PartsDir, '*.ps1') | Sort-Object { [IO.Path]::GetFileName($_) })) { $names += (Split-Path -Leaf $f) }
     }
     $paths = @()
     foreach ($n in $names) {
@@ -21,16 +21,27 @@ function Get-PartPaths([string[]]$names) {
     return $paths
 }
 
-# Every part must parse on its own (a fragment is valid PowerShell at script scope).
+# Every part must parse on its own (a fragment is valid PowerShell at script scope). The
+# Language.Parser class is 3.0+; on 2.0 the part is compiled instead ([scriptblock]::Create
+# parses the whole text and throws on a syntax error), which is how the suites run there.
 function Assert-PartsParse([string[]]$names) {
-    foreach ($n in $names) {
-        $path = Join-Path $script:PartsDir $n
+    foreach ($n in $names) { Assert-FileParses (Join-Path $script:PartsDir $n) $n }
+}
+
+# A script file must parse: through the Language.Parser class (3.0+), its errors listed; or -
+# on 2.0, which has no such class - by compiling the text, which throws on a syntax error.
+function Assert-FileParses([string]$path, [string]$what) {
+    $parser = 'System.Management.Automation.Language.Parser' -as [type]
+    if ($parser) {
         $tokens = $null; $errs = $null
-        [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errs) | Out-Null
+        $parser::ParseFile($path, [ref]$tokens, [ref]$errs) | Out-Null
         if ($errs -and $errs.Count -gt 0) {
-            foreach ($e in $errs) { Write-Host ("PARSE ERROR {0} line {1}: {2}" -f $n, $e.Extent.StartLineNumber, $e.Message) }
-            throw "$n does not parse"
+            foreach ($e in $errs) { Write-Host ("PARSE ERROR {0} line {1}: {2}" -f $what, $e.Extent.StartLineNumber, $e.Message) }
+            throw "$what does not parse"
         }
+    } else {
+        try { $null = [scriptblock]::Create([IO.File]::ReadAllText($path)) }
+        catch { Write-Host ("PARSE ERROR {0}: {1}" -f $what, $_.Exception.Message); throw "$what does not parse" }
     }
 }
 
@@ -50,6 +61,54 @@ function Assert-True($cond, [string]$what) {
     Write-Host "ok   $what"
 }
 
+# PowerShell 2.0 has no ConvertFrom-Json / ConvertTo-Json (they are 3.0+). There a report is
+# read through the JavaScriptSerializer of .NET 3.5 - present on every Windows 7 - and its
+# dictionaries and arrays are turned into objects with note properties and object arrays, so
+# the tests read a peer's report the same way on every engine. ConvertTo-Json serves one
+# diagnostic line there: an object's note properties, written by hand.
+if (-not (Get-Command ConvertFrom-Json -ErrorAction SilentlyContinue)) {
+    function ConvertFrom-JsonObject($o) {
+        if ($o -is [System.Collections.IDictionary]) {
+            $h = @{}
+            foreach ($k in @($o.Keys)) { $h[[string]$k] = (ConvertFrom-JsonObject $o[$k]) }
+            return (New-Object PSObject -Property $h)
+        }
+        if ($o -is [System.Collections.IEnumerable] -and -not ($o -is [string])) {
+            $items = New-Object 'System.Collections.ArrayList'
+            foreach ($e in $o) { $null = $items.Add((ConvertFrom-JsonObject $e)) }
+            return ,$items.ToArray()
+        }
+        return $o
+    }
+    function ConvertFrom-Json {
+        param([Parameter(ValueFromPipeline = $true)][string]$InputObject)
+        process {
+            Add-Type -AssemblyName System.Web.Extensions
+            $serializer = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+            return ,(ConvertFrom-JsonObject ($serializer.DeserializeObject($InputObject)))
+        }
+    }
+    function ConvertTo-Json {
+        param([Parameter(ValueFromPipeline = $true)]$InputObject, [switch]$Compress)
+        process {
+            # one object's note properties, a scalar or the count of what is not one
+            $parts = @()
+            foreach ($m in $InputObject.PSObject.Properties) {
+                if ($m.MemberType -ne 'NoteProperty') { continue }
+                $v = $m.Value
+                if ($v -eq $null) { $v = 'null' }
+                elseif ($v -is [bool]) { $v = $(if ($v) { 'true' } else { 'false' }) }
+                elseif ($v -is [string]) { $v = '"' + $v.Replace('\', '\\').Replace('"', '\"') + '"' }
+                elseif ($v -is [System.Collections.IEnumerable]) { $v = '"(' + @($v).Count + ' items)"' }
+                else { $v = '' + $v }
+                $parts += ('"' + $m.Name + '":' + $v)
+            }
+            if ($parts.Count -eq 0) { return [string]$InputObject }
+            return '{' + ($parts -join ',') + '}'
+        }
+    }
+}
+
 # Starts one of the loopback peers (tests/wspeer.py, tests/hubpeer.py) on a port the
 # operating system picks, and waits until it listens. The peer is asked for port 0 and
 # reports the port it got in its "<report>.ready" file: a fixed port may be reserved or
@@ -58,7 +117,8 @@ function Assert-True($cond, [string]$what) {
 # listening". Returns @{ proc; port; ready; out; err } - hand it to Stop-LoopbackPeer.
 #   Start-LoopbackPeer <peer script> <report file> <the peer's arguments after the port> [<seconds>] [<label>]
 function Start-LoopbackPeer([string]$peerScript, [string]$report, [string[]]$afterPort, [int]$waitSec = 20, [string]$label = '') {
-    $py = (Get-Command python -ErrorAction Stop).Source
+    # .Path is the application's own file on every engine; .Source names it only on 3.0+
+    $py = @((Get-Command python -ErrorAction Stop))[0].Path
     $info = @{ proc = $null; port = 0; ready = ($report + '.ready'); out = ($report + '.stdout'); err = ($report + '.stderr') }
     $argv = @('-I', ('"' + $peerScript + '"'), '0')
     foreach ($a in $afterPort) { $argv += ('"' + $a + '"') }

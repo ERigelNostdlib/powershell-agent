@@ -51,14 +51,29 @@ Init-Ntbind
 $script:sessionKey = '00000000-0000-0000-0000-000000000000'
 
 # ── identity against the OS ──
-$reg64 = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
-$truthGuid = '' + $reg64.OpenSubKey('SOFTWARE\Microsoft\Cryptography').GetValue('MachineGuid')
-$reg64.Close()
+# The 64-bit registry view for the cross-check, on every engine and bitness.
+$truthGuid = ''
+if ('Microsoft.Win32.RegistryView' -as [type]) {
+    $reg64 = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64)
+    $truthGuid = '' + $reg64.OpenSubKey('SOFTWARE\Microsoft\Cryptography').GetValue('MachineGuid')
+    $reg64.Close()
+} elseif ([IntPtr]::Size -eq 8) {
+    # a 64-bit process holds the 64-bit view by default
+    $reg64 = [Microsoft.Win32.Registry]::LocalMachine
+    $truthGuid = '' + $reg64.OpenSubKey('SOFTWARE\Microsoft\Cryptography').GetValue('MachineGuid')
+    $reg64.Close()
+} else {
+    # A 32-bit process on the 2.0/3.5 CLR cannot open the 64-bit view (the key is
+    # redirected under WOW64): reg.exe is asked for it. The agent reads the key through
+    # ntdll, which knows no redirection.
+    $regLines = @(& reg.exe query 'HKLM\SOFTWARE\Microsoft\Cryptography' /v MachineGuid /reg:64)
+    foreach ($rl in $regLines) { if ($rl -match '^\s*MachineGuid\s+REG_SZ\s+(\S+)') { $truthGuid = $Matches[1] } }
+}
 $mg = Get-MachineGuid
 Write-Host "     MachineGuid $mg (the registry says $($truthGuid.ToLower()))"
 Assert-Eq $mg $truthGuid.ToLower() 'MachineGuid, 64-bit registry view'
 $smb = Get-SmbiosUuid
-$wmiUuid = (('' + (Get-CimInstance Win32_ComputerSystemProduct).UUID).ToLower())
+$wmiUuid = (('' + (Get-WmiObject Win32_ComputerSystemProduct).UUID).ToLower())
 Write-Host "     SMBIOS UUID  $smb (WMI says $wmiUuid)"
 Assert-Eq $smb $wmiUuid 'SMBIOS Type 1 UUID, byte order undone (WMI agrees)'
 Assert-Eq (Peb-Env 'COMPUTERNAME') $env:COMPUTERNAME 'COMPUTERNAME from the PEB environment'
@@ -82,8 +97,10 @@ function Head([string]$n) { foreach ($l in $lines) { if ($l.StartsWith($n + ': '
 Assert-Eq (Head 'X-Api-Version') '1' 'X-Api-Version'
 Assert-Eq (Head 'X-Device-Id') $truthGuid.ToLower() 'X-Device-Id is MachineGuid'
 Assert-Eq (Head 'X-Session-Id') $script:sessionKey 'X-Session-Id'
-Assert-Eq (Head 'X-Device-Name') $env:COMPUTERNAME 'X-Device-Name'
-Assert-Eq (Head 'X-User-Id') $env:USERNAME 'X-User-Id'
+# header values are HTTP-safe (a character outside 32..126 becomes '?'): a non-ASCII
+# computer name or user name - Cyrillic on more than one target - arrives replaced
+Assert-Eq (Head 'X-Device-Name') (Http-Safe $env:COMPUTERNAME) 'X-Device-Name is the HTTP-safe computer name'
+Assert-Eq (Head 'X-User-Id') (Http-Safe $env:USERNAME) 'X-User-Id is the HTTP-safe user name'
 Assert-Eq (Head 'X-Platform') 'Windows' 'X-Platform'
 Assert-Eq (Head 'X-Client-Id') '3' 'X-Client-Id is the PowerShell breed'
 Assert-Eq (Head 'X-Client-Features') '1f00000000000000' 'X-Client-Features: Shell + FileSystem + Display + 0x0B + 0x0C'

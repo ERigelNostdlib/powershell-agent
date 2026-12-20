@@ -77,8 +77,9 @@
         $keep = $script:fsStatus
         $serial = [uint32]0
         # FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE: the same open as a listing.
-        # (The GENERIC_* bits are kernel32's business - NtCreateFile rejects them.)
-        $h = Fs-Open $root 1114224 7 1 33
+        # (The GENERIC_* bits are kernel32's business - NtCreateFile rejects them.) Nothing
+        # beyond reading: a user who may only read the root gets the serial too.
+        $h = Fs-Open $root 1048577 7 1 33
         if ($h) {
             $iosb = New-Iosb
             $buf = New-Object 'byte[]' 128

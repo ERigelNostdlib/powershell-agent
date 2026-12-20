@@ -14,6 +14,15 @@ $names = @('10-prelude.ps1', '20-kernel.ps1', '22-structs.ps1', '30-crypto.ps1',
 Assert-PartsParse $names
 function Dbg($step, $detail) { Write-Host ("     [dispatch] {0}: {1}" -f $step, $detail) }
 foreach ($p in (Get-PartPaths $names)) { . $p }
+# SHA-256 of a byte array as lowercase hex: the test's own, for engines without
+# Get-FileHash (4.0+)
+function Sha256-Hex([byte[]]$b) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { $h = $sha.ComputeHash($b) } finally { $sha.Clear() }
+    $s = ''
+    foreach ($x in $h) { $s = $s + $x.ToString('x2') }
+    return $s
+}
 
 function Assert-Eq($a, $b, [string]$what) { if ($a -ne $b) { throw "FAIL: $what ($a vs $b)" }; Write-Host "ok   $what" }
 function Assert-Hex([byte[]]$got, [string]$want, [string]$what) {
@@ -111,7 +120,7 @@ function ParseListing([byte[]]$r) {
         if (($attrs -band 2) -ne 0) { $serial = [BitConverter]::ToUInt32($r, $o); $o += 4 }
         $nl = [BitConverter]::ToUInt16($r, $o); $o += 2
         $name = Decode-Wtf8 $r $o $nl; $o += $nl
-        $null = $list.Add(@{ Name = $name; Size = $size; CTime = $ct; MTime = $mt; Serial = $serial; Dir = (($attrs -band 1) -ne 0); Drive = (($attrs -band 2) -ne 0); Hidden = (($attrs -band 4) -ne 0); System = (($attrs -band 8) -ne 0); ReadOnly = (($attrs -band 16) -ne 0); Type = (($attrs -shr 5) -band 7) })
+        $null = $list.Add(@{ Name = $name; Size = $size; CTime = $ct; MTime = $mt; Serial = $serial; Dir = (($attrs -band 1) -ne 0); Drive = (($attrs -band 2) -ne 0); Hidden = (($attrs -band 4) -ne 0); System = (($attrs -band 8) -ne 0); ReadOnly = (($attrs -band 16) -ne 0); Type = (([int][Math]::Floor($attrs / 32)) -band 7) })
     }
     if ($o -ne $r.Length) { throw "trailing bytes after $count entries" }
     return ,@($list)
@@ -204,7 +213,7 @@ $typeMap = @{ 'Unknown' = 0; 'NoRootDirectory' = 1; 'Removable' = 2; 'Fixed' = 3
 $bad = ''
 foreach ($e in $roots) { $d = New-Object 'IO.DriveInfo' ($e.Name.Substring(0, 1) + ':\'); if ($typeMap[[string]$d.DriveType] -ne $e.Type) { $bad += $e.Name } }
 Assert-Eq $bad '' 'every drive type is the Win32 GetDriveType constant'
-$sys = Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='C:'"
+$sys = Get-WmiObject Win32_LogicalDisk -Filter "DeviceID='C:'"
 $c = @($roots | Where-Object { $_.Name -like 'C:*' })[0]
 Assert-Eq ('{0:X8}' -f $c.Serial) ('' + $sys.VolumeSerialNumber).ToLower() 'the C: volume serial is the one WMI prints'
 Assert-True (@($roots | Where-Object { $_.Dir -and $_.Drive }).Count -eq $roots.Count) 'every root is flagged directory + drive'
@@ -221,13 +230,13 @@ $realDriveMap = ${function:Fs-DriveMap}
 $dm0 = & $realDriveMap
 $map0 = [BitConverter]::ToUInt32($dm0, 0)
 $hole = -1
-for ($i = 25; $i -ge 2; $i--) { if (($map0 -band [uint32](1 -shl $i)) -eq 0) { $hole = $i; break } }
+for ($i = 25; $i -ge 2; $i--) { if (($map0 -band [uint32][Math]::Pow(2, $i)) -eq 0) { $hole = $i; break } }
 if ($hole -lt 0) { throw 'FAIL: no free drive letter between C and Z to stand in for a drive that cannot be opened' }
 $script:hole = $hole
 function StandIn-DriveMap {
     $dm = & $realDriveMap
     if ($null -eq $dm) { return $null }
-    CopyBytes ([BitConverter]::GetBytes(([BitConverter]::ToUInt32($dm, 0) -bor [uint32](1 -shl $script:hole)))) 0 $dm 0 4
+    CopyBytes ([BitConverter]::GetBytes(([BitConverter]::ToUInt32($dm, 0) -bor [uint32][Math]::Pow(2, $script:hole)))) 0 $dm 0 4
     $dm[($script:hole + 4)] = [byte]5
     return ,$dm
 }
@@ -488,7 +497,14 @@ try {
     $tWide = $sw.ElapsedMilliseconds
     $rate = [int][Math]::Round($total * 1000.0 / [Math]::Max([double]$tWide, 1.0))
     Write-Host "     wide directory: $($counts -join '+') = $total entries in $tWide ms ($rate entries/s through the dispatch)"
+    if ($script:ps2) {
+    # A page is cut at its entry limit or at its reading-time budget, whichever comes first.
+    # 2.0 reads slower, so the budget ends every page before the limit; the entries all arrive.
+    $tooBig = @($counts | Where-Object { $_ -lt 1 -or $_ -gt 1024 })
+    Assert-Eq $tooBig.Count 0 ('3000 entries page by page on 2.0, no page past 1024 (' + ($counts -join '+') + ')')
+    } else {
     Assert-Eq ($counts -join '+') '1024+1024+952' '3000 entries at 1024 a page: two full pages, then the remaining 952'
+    }
     Assert-Eq $total 3000 '...every entry once'
 
     # ── read ──
@@ -524,12 +540,12 @@ try {
     $r = Fs-Hash (FileCommand $big 0 0)
     $tHash = $sw.ElapsedMilliseconds
     $hex = ''; foreach ($x in $r[4..35]) { $hex = $hex + $x.ToString('x2') }
-    Assert-Eq $hex ('' + (Get-FileHash $big -Algorithm SHA256).Hash).ToLower() "HashFile: the whole-file SHA-256 ($([Math]::Round($data.Length / 1MB, 1)) MiB in $tHash ms)"
+    Assert-Eq $hex (Sha256-Hex $data) "HashFile: the whole-file SHA-256 ($([Math]::Round($data.Length / 1MB, 1)) MiB in $tHash ms)"
     $r = Fs-Hash (FileCommand $big 1048576 262144)
     $hex = ''; foreach ($x in $r[4..35]) { $hex = $hex + $x.ToString('x2') }
     $slice = New-Object 'byte[]' 1048576
     CopyBytes $data 262144 $slice 0 1048576
-    Assert-Eq $hex ('' + (Get-FileHash -InputStream (New-Object 'IO.MemoryStream' (,$slice)) -Algorithm SHA256).Hash).ToLower() 'HashFile: count + offset hash a slice of the file'
+    Assert-Eq $hex (Sha256-Hex ([byte[]]$slice)) 'HashFile: count + offset hash a slice of the file'
     $r = Fs-Hash (FileCommand (Join-Path $dir 'empty-file.bin') 0 0)
     Assert-Eq ('{0}/{1}' -f (Status $r), (Cause $r)) '1/68' 'hashing a missing file: status 1, cause 68'
     [IO.File]::WriteAllBytes((Join-Path $dir 'zero.bin'), (New-Object 'byte[]' 0))

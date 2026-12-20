@@ -143,12 +143,16 @@
         return (BindPtr $fp $sig)
     }
     # One native call. $a is the argument array - every element already CAST to its
-    # parameter type at the call site (the CLR2 binder refuses wrapped values).
-    function Nc($d, [object[]]$a) { return $d.DynamicInvoke($a) }
+    # parameter type at the call site (the CLR2 binder refuses wrapped values). On 2.0 a
+    # function result inside it is wrapped whatever the call site does: Bare-Args (the
+    # prelude) strips it, and on 3.0+ nothing is wrapped and nothing runs.
+    function Nc($d, [object[]]$a) { if ($script:ps2) { $a = Bare-Args $a }; return $d.DynamicInvoke($a) }
 
     # ── exports ──
     # Fills $table with the module's exports by name hash; without one, the agent's own table.
     # A forwarded export (its entry point lies inside the export directory) is left out.
+    # The buffer is read here, directly: on 2.0 a function call costs by the size of the
+    # array handed to it, and a helper per name over this 60 KB buffer is half a minute.
     function Build-ExportTable([IntPtr]$mod, $table) {
         if (-not $table) { $table = $exports }
         $lf = MemRd32 $mod 60
@@ -160,17 +164,19 @@
         if ($expRva -le 0 -or $expSize -le 0) { return }
         $buf = New-Object 'byte[]' $expSize
         MemRdBytes (PtrAdd $mod ([int]$expRva)) $buf $expSize
-        $nNames = [uint32](RdU32 $buf 24)
-        $fOff = [int](RdU32 $buf 28) - [int]$expRva
-        $nOff = [int](RdU32 $buf 32) - [int]$expRva
-        $oOff = [int](RdU32 $buf 36) - [int]$expRva
+        $nNames = [BitConverter]::ToUInt32($buf, 24)
+        $fOff = [int][BitConverter]::ToUInt32($buf, 28) - [int]$expRva
+        $nOff = [int][BitConverter]::ToUInt32($buf, 32) - [int]$expRva
+        $oOff = [int][BitConverter]::ToUInt32($buf, 36) - [int]$expRva
         $end = [uint32]($expRva + [uint32]$expSize)
+        $modAddr = $mod.ToInt64()
+        if (-not $is64) { $modAddr = $mod.ToInt32() }
         $ii = [uint32]0
         while ($ii -lt $nNames) {
             $i4 = [int]($ii * [uint32]4)
             $i2 = [int]($ii * [uint32]2)
             $ii = $ii + [uint32]1
-            $nameRva = RdU32 $buf ($nOff + $i4)
+            $nameRva = [BitConverter]::ToUInt32($buf, ($nOff + $i4))
             if ($nameRva -lt $expRva -or $nameRva -ge $end) { continue }
             $o = [int]($nameRva - $expRva)
             $hv = [uint64]77777
@@ -180,10 +186,10 @@
                 $hv = (($hv * [uint64]33) + [uint64]$ch) -band [uint64]4294967295
                 $o++
             }
-            $ord = [int](RdU16 $buf ($oOff + $i2))
-            $fr = RdU32 $buf ($fOff + ($ord * 4))
+            $ord = [int][BitConverter]::ToUInt16($buf, ($oOff + $i2))
+            $fr = [BitConverter]::ToUInt32($buf, ($fOff + ($ord * 4)))
             if ($fr -ge $expRva -and $fr -lt $end) { continue }
-            $table[[uint32]$hv] = PtrAdd $mod ([int]$fr)
+            $table[[uint32]$hv] = [IntPtr]($modAddr + [int]$fr)
         }
     }
 
@@ -344,15 +350,20 @@
     #   close NtClose · avm NtAllocateVirtualMemory · fvm4 / fvm5 NtFreeVirtualMemory ·
     #   qip NtQueryInformationProcess · qvm NtQueryVirtualMemory ·
     #   qsi NtQuerySystemInformation · cev NtCreateEvent · wfs NtWaitForSingleObject ·
-    #   dio NtDeviceIoControlFile · crf NtCreateFile · opf NtOpenFile ·
+    #   crf NtCreateFile · opf NtOpenFile ·
     #   qdf NtQueryDirectoryFile · rdf NtReadFile · wrf NtWriteFile · qif NtQueryInformationFile ·
-    #   sif NtSetInformationFile · qvf NtQueryVolumeInformationFile · okey NtOpenKey ·
+    #   qvf NtQueryVolumeInformationFile · okey NtOpenKey ·
     #   qvkey NtQueryValueKey · d2n RtlDosPathNameToNtPathName_U · fus RtlFreeUnicodeString ·
-    #   gver RtlGetVersion · root RtlGetNtSystemRoot · exit RtlExitUserProcess ·
+    #   exit RtlExitUserProcess ·
     #   npf NtCreateNamedPipeFile · cup NtCreateUserProcess · cpp RtlCreateProcessParametersEx ·
-    #   dpp RtlDestroyProcessParameters · term NtTerminateProcess · dly NtDelayExecution ·
-    #   diom NtDeviceIoControlFile (unmanaged buffers) · resev NtResetEvent ·
+    #   dpp RtlDestroyProcessParameters · term NtTerminateProcess ·
+    #   diom NtDeviceIoControlFile (every buffer in unmanaged memory) · resev NtResetEvent ·
     #   ldl LdrLoadDll · rcm RtlCompareMemory
+    # Every export bound here must exist on every supported Windows AND be called: a missing
+    # one throws and ends the agent before its first dial, and one nothing calls is a
+    # missing one waiting to happen (tests/test-kernel.ps1 holds both). RtlGetNtSystemRoot
+    # is not among them: Windows 7's ntdll does not export it (Windows 8 and newer do), and
+    # the Windows directory is read from the PEB's environment (Peb-Env 'SystemRoot').
     # ULONG parameters are 'u' (32-bit) everywhere: on x86 a 64-bit slot shifts every later
     # stack argument, which is invisible on x64 (register args) and fatal under WOW64.
     function Init-Ntbind {
@@ -366,28 +377,23 @@
         $K.qsi = BindNt 1788049396 'i|i,b,u,p'
         $K.cev = BindNt 528247177 'i|b,u,p,i,y'
         $K.wfs = BindNt 338484872 'i|p,y,p'
-        $K.dio = BindNt 827740188 'i|p,p,p,p,b,u,b,u,b,u'
         $K.crf = BindNt 1447685255 'i|b,u,p,b,p,u,u,u,u,p,u'
         $K.opf = BindNt 2892493061 'i|b,u,p,b,u,u'
         $K.qdf = BindNt 1843317310 'i|p,p,p,p,b,b,u,i,y,p,y'
         $K.rdf = BindNt 409156559 'i|p,p,p,p,b,b,u,p,p'
         $K.wrf = BindNt 4154548478 'i|p,p,p,p,b,b,u,p,p'
         $K.qif = BindNt 1576655343 'i|p,b,b,u,i'
-        $K.sif = BindNt 2960049989 'i|p,b,b,u,i'
         $K.qvf = BindNt 1036012583 'i|p,b,b,u,i'
         $K.okey = BindNt 1389161870 'i|b,u,p'
         $K.qvkey = BindNt 3416947311 'i|p,p,i,b,u,p'
         $K.d2n = BindNt 2327196222 'y|b,b,p,p'
         $K.fus = BindNt 1141000291 'v|b'
-        $K.gver = BindNt 75997993 'i|b'
-        $K.root = BindNt 1028174606 'p|'
         $K.exit = BindNt 2198134011 'v|i'
         $K.npf = BindNt 1226889338 'i|b,u,p,b,u,u,u,u,u,u,u,u,u,p'
         $K.cup = BindNt 756952773 'i|b,b,u,u,p,p,u,u,p,p,p'
         $K.cpp = BindNt 3001404071 'i|b,p,p,p,p,p,p,p,p,p,u'
         $K.dpp = BindNt 2063286400 'v|p'
         $K.term = BindNt 3515282203 'i|p,i'
-        $K.dly = BindNt 4265503094 'i|y,p'
         # the same call with every buffer in unmanaged memory (an I/O that stays pending
         # keeps writing into them after the call returns)
         $K.diom = BindNt 827740188 'i|p,p,p,p,p,u,p,u,p,u'

@@ -13,10 +13,12 @@ function Read-WStr([IntPtr]$p, [int]$max) {
     while ($n -lt $max -and ($b[$n] -ne 0 -or $b[$n + 1] -ne 0)) { $n = $n + 2 }
     return (S16 $b 0 $n)
 }
-# Test-side stand-ins for two helpers the agent itself no longer carries (a function nothing
-# in a flavor calls does not ship): a NUL-terminated UTF-16LE string in unmanaged memory, and
-# a committed+reserved block through NtAllocateVirtualMemory - the shape the 0x0C arm stages
-# its image with, which Nt-Free then releases.
+# Test-side stand-ins for helpers a flavor does not ship (a function nothing in the agent calls
+# is refused by the build): a NUL-terminated UTF-16LE string in unmanaged memory, a
+# committed+reserved block through NtAllocateVirtualMemory - the shape the 0x0C arm stages
+# its image with, which Nt-Free then releases - and a 16-bit read out of a byte array (the
+# export table reads its buffer inline, for 2.0's sake).
+function Test-RdU16([byte[]]$b, [int]$o) { return [uint32]([BitConverter]::ToUInt16($b, $o)) }
 function Test-WStr([string]$s) {
     $b = U16 $s
     $p = MemAlloc ($b.Length + 2)
@@ -89,12 +91,23 @@ Write-Host ("PEB OS version {0}.{1} build {2}" -f (MemRd32 $script:peb (Off-Peb 
 $spi = New-Object 'byte[]' 16
 $st = [int](Nc $K.qsi @(1, [byte[]]$spi, [uint32]16, [IntPtr]::Zero))
 Assert-True ($st -ge 0) 'NtQuerySystemInformation(SystemProcessorInformation) through a delegate'
-Write-Host ("SystemProcessorInformation: arch {0} (9 x64, 0 x86, 12 arm64), level {1}" -f (RdU16 $spi 0), (RdU16 $spi 2))
+Write-Host ("SystemProcessorInformation: arch {0} (9 x64, 0 x86, 12 arm64), level {1}" -f (Test-RdU16 $spi 0), (Test-RdU16 $spi 2))
 $imgBase = MemRdPtr $script:peb (Off-Peb 16 8)
 $lfOff = MemRd32 $imgBase 60
 Write-Host ("host image 0x{0:X}: machine 0x{1:X4}" -f $imgBase.ToInt64(), (MemRdU16 (PtrAdd $imgBase ($lfOff + 4)) 0))
-$rootPtr = [IntPtr](Nc $K.root @())
-Write-Host ("RtlGetNtSystemRoot -> {0}" -f (Read-WStr $rootPtr 64))
+
+# ── an Rtl routine through an emitted delegate ──
+# An export every supported Windows carries, bound here for this probe alone (the agent binds
+# nothing it does not call): RtlGetNtSystemRoot is not one such export (Windows 7's ntdll has
+# no such export), which is one reason nothing binds it.
+$rtlGetVersion = BindNt (Hash-Str 'RtlGetVersion') 'i|b'
+$osvi = New-Object 'byte[]' 284
+$osvi[0] = [byte]28; $osvi[1] = [byte]1                # dwOSVersionInfoSize = 284 (RTL_OSVERSIONINFOEXW)
+$st = [int](Nc $rtlGetVersion (,[byte[]]$osvi))
+Assert-True ($st -eq 0) 'RtlGetVersion through a delegate'
+Write-Host ("RtlGetVersion -> {0}.{1} build {2}" -f (RdU32 $osvi 4), (RdU32 $osvi 8), (RdU32 $osvi 12))
+$pebMajor = MemRd32 $script:peb (Off-Peb 280 164)
+Assert-True ((RdU32 $osvi 4) -eq [uint32]$pebMajor) 'RtlGetVersion major version equals the PEB OS version'
 
 # ── registry through ntdll: the console code page (OBJECT_ATTRIBUTES/UNICODE_STRING in
 #    one unmanaged block; the registry probe lives in the identity part, this is the raw path)
@@ -179,4 +192,63 @@ if ($is64) {
 $stFree = Nt-Free $blk2
 Assert-True ($stFree -ge 0) ('Nt-Free answers a success status (0x{0:X8})' -f $stFree)
 Assert-True ((Test-MemState $blk2) -eq 65536) 'Nt-Free releases the block (the address reads MEM_FREE afterwards)'
+
+# ── the export table ──
+# Hashed once out of ntdll's export directory, keyed by the agent's own name hash. The buffer
+# is read inline (on 2.0 a helper call costs by the size of the array handed to it: a helper
+# per name made this half a minute), so the table is cross-checked against the hash function.
+Assert-True ($exports.Count -gt 1000) 'ntdll exports are hashed into the table'
+Assert-True ($exports.ContainsKey((Hash-Str 'NtClose'))) 'the table is keyed by the name hash (NtClose is in it)'
+Assert-True ($exports.ContainsKey((Hash-Str 'RtlGetVersion'))) 'the table is keyed by the name hash (RtlGetVersion is in it)'
+Assert-True (($exports[(Hash-Str 'NtClose')].ToInt64() - $script:ntdll.ToInt64()) -gt 0) 'an entry is an address inside ntdll'
+
+# ── every bound export is a called one ──
+# A binding nothing calls is not free: a missing export throws and ends the agent before its
+# first dial, and Windows 7's ntdll lacks at least one (RtlGetNtSystemRoot). So each alias
+# Init-Ntbind binds must be read somewhere outside that function.
+$kernelText = [IO.File]::ReadAllText((Join-Path $script:PartsDir '20-kernel.ps1'))
+$bindBlock = [regex]::Match($kernelText, '(?s)function Init-Ntbind \{.*?\n    \}').Value
+Assert-True ($bindBlock.Length -gt 0) 'Init-Ntbind is found in the kernel part'
+$kernelUse = $kernelText.Replace($bindBlock, '')
+$partsUse = $kernelUse
+foreach ($f in (Get-PartPaths)) { if ((Split-Path -Leaf $f) -ne '20-kernel.ps1') { $partsUse = $partsUse + [IO.File]::ReadAllText($f) } }
+$bound = @([regex]::Matches($bindBlock, '\$K\.(\w+) = BindNt ') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+Assert-True ($bound.Count -ge 30) ('Init-Ntbind binds the native surface (' + $bound.Count + ' aliases)')
+foreach ($alias in $bound) {
+    Assert-True ([regex]::IsMatch($partsUse, ('\$K\.' + $alias + '\b'))) ('$K.' + $alias + ' is bound and called somewhere')
+}
+
+# ── the PowerShell 2.0 argument path ──
+# 2.0 wraps every function result in a PSObject and the binder behind a native call refuses a
+# wrapped argument; Bare-Args strips the wrappers inside the three reflection helpers, and
+# only when the engine is 2.0. The refusal is reproduced here with a hand-wrapped value on
+# every engine: the switch is forced off for the refusal and on for the pass, and put back to
+# what this engine made of it.
+$ps2Own = $script:ps2
+$mbi3 = New-Object 'byte[]' 64
+$mbiP = New-Object 'byte[]' 64
+# a low address, asked about (not read), and ntdll's mapped header for the read
+$wrapped = New-Object 'System.Management.Automation.PSObject' -ArgumentList ([IntPtr]65536)
+$wrappedBase = New-Object 'System.Management.Automation.PSObject' -ArgumentList ([IntPtr]$script:ntdll)
+$oStateW = 32; if (-not $is64) { $oStateW = 16 }           # MEMORY_BASIC_INFORMATION's State, by process width
+# the same query with a plain argument: what the wrapped call must answer. No state is assumed
+# for the address - whether it is free or committed is the system's business.
+$stP = [int](Nc $K.qvm @([IntPtr](-1), [IntPtr]65536, 0, [byte[]]$mbiP, [uint32]64, [IntPtr]::Zero))
+Assert-True ($stP -eq 0) 'the memory query with a plain argument answers'
+$refused = $false
+$script:ps2 = $false
+try { $null = Nc $K.qvm @([IntPtr](-1), $wrapped, 0, [byte[]]$mbi3, [uint32]64, [IntPtr]::Zero) } catch { $refused = $true }
+Assert-True $refused 'with the 2.0 switch off a wrapped argument is refused, as 2.0 itself refuses it'
+$stW = -1
+$vW = -1
+try {
+    $script:ps2 = $true
+    $stW = [int](Nc $K.qvm @([IntPtr](-1), $wrapped, 0, [byte[]]$mbi3, [uint32]64, [IntPtr]::Zero))
+    $vW = [int](@(CallStatic $marshal 'ReadInt32' @($wrappedBase, [int]0))[0])
+} finally { $script:ps2 = $ps2Own }
+$stateW = RdU32 $mbi3 $oStateW
+Assert-True ($stW -eq 0 -and $stateW -eq (RdU32 $mbiP $oStateW)) 'with the 2.0 switch on the same wrapped argument goes through the native call and answers like the plain one'
+Assert-True ($vW -eq (MemRd32 $script:ntdll 0)) 'with the 2.0 switch on a wrapped argument goes through InvokeMember too'
+Assert-True ($script:ps2 -eq $ps2Own) 'the switch is back to what this engine made of it'
+Write-Host ('the engine is 2.0: ' + $ps2Own)
 Write-Host 'ALL KERNEL CHECKS PASSED'

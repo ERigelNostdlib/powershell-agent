@@ -12,6 +12,15 @@
 #   • The default binder refuses string->enum: enum values come from the enum's own fields.
 #   • Helpers return comma-wrapped (so byte[] survives the pipeline): unwrap @(…)[0] and
 #     CAST at every re-bind - the CLR2 binder refuses a PSObject-wrapped argument.
+#   • PowerShell 2.0 wraps EVERY function result in a PSObject, and a wrapper that reaches
+#     the binder inside an argument array is refused ("cannot convert PSObject to IntPtr")
+#     - a cast at the call site covers a variable, not a function result passed straight in.
+#     Bare-Args strips the wrappers in the three reflection helpers, on 2.0 only.
+#   • Passing an array to a function costs by the array's SIZE on 2.0 (tens of ns an
+#     element, nothing on 3.0+): a helper called per element of a large buffer reads the
+#     buffer in its caller instead (Build-ExportTable).
+#   • 2.0's -band/-bor/-bxor are signed 64-bit only and throw on an operand of 2^63 or
+#     more: a full 64-bit product takes its low bits by remainder, never by mask.
 #   • Every statement-level helper call whose result is unused is $null =-captured.
 #   • ',' binds LOOSER than arithmetic: never put a binary operator inside a comma-list
 #     element - hoist it into a variable or parenthesize it.
@@ -25,9 +34,17 @@
     function ResolveS($n) { return $sysAsm.GetType([string]$n) }
     # Static vs instance members get separate helpers (flags must say which); args travel in
     # @() - every non-primitive argument is CAST at the call site so no PSObject wrapper
-    # reaches the binder. Results return comma-wrapped.
-    function CallStatic($t, $n, $a) { return ,($t.InvokeMember([string]$n, 'InvokeMethod,Public,Static', $null, $null, $a)) }
-    function CallInst($o, $n, $a) { return ,($o.GetType().InvokeMember([string]$n, 'InvokeMethod,Public,Instance', $null, $o, $a)) }
+    # reaches the binder. Results return comma-wrapped. On 2.0 the wrappers that slip past
+    # a cast come off here: a function's result is wrapped whatever the call site does.
+    $script:ps2 = ($PSVersionTable.PSVersion.Major -lt 3)
+    function Bare-Args($a) {
+        if ($a -eq $null) { return $null }
+        $u = New-Object 'object[]' $a.Length
+        for ($i = 0; $i -lt $a.Length; $i++) { $e = $a[$i]; if ($e -ne $null) { $e = $e.PSObject.BaseObject }; $u[$i] = $e }
+        return ,$u
+    }
+    function CallStatic($t, $n, $a) { if ($script:ps2) { $a = Bare-Args $a }; return ,($t.InvokeMember([string]$n, 'InvokeMethod,Public,Static', $null, $null, $a)) }
+    function CallInst($o, $n, $a) { if ($script:ps2) { $a = Bare-Args $a }; return ,($o.GetType().InvokeMember([string]$n, 'InvokeMethod,Public,Instance', $null, $o, $a)) }
     function GetProp($o, $n) { return ,($o.GetType().InvokeMember([string]$n, 'GetProperty,Public,Instance', $null, $o, $null)) }
     function GetFieldS($t, $n) { return ,($t.InvokeMember([string]$n, 'GetField,Public,Static', $null, $null, $null)) }
     # 'Public,Static' -> the enum's boxed value. Enum.Parse is the one string->enum path
@@ -52,7 +69,6 @@
     function BytesOf([byte[]]$a, [byte[]]$b) { return ,([byte[]]($a + $b)) }
     function U32Bytes([uint32]$n) { return ,([byte[]](@(CallStatic (ResolveM 'System.BitConverter') 'GetBytes' @([uint32]$n))[0])) }
     function U64Bytes([uint64]$n) { return ,([byte[]](@(CallStatic (ResolveM 'System.BitConverter') 'GetBytes' @([uint64]$n))[0])) }
-    function RdU16([byte[]]$b, [int]$o) { return [uint32]([BitConverter]::ToUInt16($b, $o)) }
     function RdU32([byte[]]$b, [int]$o) { return [uint32]([BitConverter]::ToUInt32($b, $o)) }
     function RdU64([byte[]]$b, [int]$o) { return [uint64]([BitConverter]::ToUInt64($b, $o)) }
     function CopyBytes([byte[]]$src, [int]$so, [byte[]]$dst, [int]$do, [int]$n) { [Array]::Copy($src, $so, $dst, $do, $n) }

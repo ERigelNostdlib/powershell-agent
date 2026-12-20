@@ -162,6 +162,10 @@ def fmul_lines():
              "    # x^8 = x^7 - x^6 - x^3 + 1 (mod p), x = 2^32, applied as ONE map over the 16\n"
              "    # product words in signed 64-bit accumulators, then the bias/carry that makes the\n"
              "    # fold unsigned again.\n"
+             "    # The product words take their low 32 bits by REMAINDER, never by mask: a partial\n"
+             "    # sum here is a full 64-bit value, and PowerShell 2.0's -band is signed 64-bit\n"
+             "    # only - it throws on 2^63 or more. The remainder costs the same on every version.\n"
+             "    # The tail's masks stay: its sums are small (c < 2^6 there).\n"
              "    function F-Mul([uint32[]]$a, [uint32[]]$b, [uint32[]]$r) {\n"
              "        $m = [uint64]4294967295; $p = [uint64]4294967296; $c = [uint64]0\n")
     for i in range(8):
@@ -172,7 +176,7 @@ def fmul_lines():
         for j in range(8):
             k = i + j
             base = "" if i == 0 else "$r%d + " % k
-            L.append("        $t = %s$a%d * $b%d + $c; $r%d = $t -band $m; $c = ($t - $r%d) / $p\n" % (base, i, j, k, k))
+            L.append("        $t = %s$a%d * $b%d + $c; $r%d = $t %% $p; $c = ($t - $r%d) / $p\n" % (base, i, j, k, k))
         L.append("        $r%d = $c\n" % (i + 8))
     L.append("        # the fold, straight from the product's 16 words: each result word H_j is one\n"
              "        # signed combination of them. Derived and verified by tools/gen_crypto_hot.py,\n"

@@ -22,7 +22,7 @@ bitnesses. Every construct is .NET 2.0-safe: no shift operators, no `::new()`, n
 | TLS 1.3 | Written in script: `TLS_CHACHA20_POLY1305_SHA256`, secp256r1, the RFC 8446 key schedule. **The server certificate is not verified** (PIA's posture). |
 | Name resolution | A name is **dialed by address first**: through five Cloudflare edge addresses, the name riding each dial as SNI and `Host` (the edge serves the listener or refuses the name). Only a name none of them serves is resolved — DNS over HTTPS, against public resolvers reached by IP literal (AAAA, then A). The operating system is never asked for a name. |
 | WebSocket | RFC 6455 client in script, `ws://` or `wss://`. |
-| Identity | The registry (`MachineGuid`), the SMBIOS system UUID, the PEB's environment and version fields — through ntdll. No WMI, no COM. |
+| Identity | The SMBIOS system UUID, the registry (`MachineGuid`), the PEB's environment and version fields — through ntdll. No WMI, no COM. |
 | File manager | `NtQueryDirectoryFile`, `NtReadFile`, a streamed SHA-256. Logical drives only; a directory too big for one reply is listed page by page. A drive whose root cannot be opened — an empty optical drive, a card slot with no card — is listed with the serial 0. |
 | Screen | PIA's two commands on the bare Win32 surface: `EnumDisplayDevicesW` / `EnumDisplaySettingsW` name the displays, `BitBlt` copies one into a DIB section, the Windows Imaging Component — COM, called on its vtables — encodes the JPEG. The Win32 and COM entry points are bound like ntdll's; a module the process lacks is loaded with `LdrLoadDll`. |
 | Shell | A `cmd.exe` on named pipes, started with `NtCreateUserProcess` over a console that has no window; only its two pipe ends are inherited. |

@@ -95,7 +95,10 @@ Write-Host '------------------------'
 $lines = $hdr.Split([string[]]@("`r`n"), [StringSplitOptions]::RemoveEmptyEntries)
 function Head([string]$n) { foreach ($l in $lines) { if ($l.StartsWith($n + ': ')) { return $l.Substring($n.Length + 2) } }; return $null }
 Assert-Eq (Head 'X-Api-Version') '1' 'X-Api-Version'
-Assert-Eq (Head 'X-Device-Id') $truthGuid.ToLower() 'X-Device-Id is MachineGuid'
+# The canonical chain every breed shares: the SMBIOS uuid first, MachineGuid only when the
+# firmware table carries none.
+$wantDev = $truthGuid.ToLower(); if ($smb) { $wantDev = $smb }
+Assert-Eq (Head 'X-Device-Id') $wantDev 'X-Device-Id is the SMBIOS uuid (MachineGuid as the fallback)'
 Assert-Eq (Head 'X-Session-Id') $script:sessionKey 'X-Session-Id'
 # header values are HTTP-safe (a character outside 32..126 becomes '?'): a non-ASCII
 # computer name or user name - Cyrillic on more than one target - arrives replaced

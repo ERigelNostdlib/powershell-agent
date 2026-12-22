@@ -1,10 +1,11 @@
     # ── 50-identity.ps1 ─ who the agent says it is ────────────────────────────────
     # The identity rides the WebSocket upgrade as plain telemetry-client headers. Every
     # field is read through ntdll - no WMI, no COM, no .NET environment call:
-    #   X-Device-Id          MachineGuid from the registry (the 64-bit view first, then the
-    #                        32-bit one, then WOW6432Node by name), else the SMBIOS system
-    #                        UUID; when neither exists the header is omitted and the panel
-    #                        derives an id - never a placeholder
+    #   X-Device-Id          the SMBIOS system UUID (the string Win32_ComputerSystemProduct.UUID
+    #                        returns; an all-00 / all-FF one is skipped), else MachineGuid from
+    #                        the registry (the 64-bit view first, then the 32-bit one, then
+    #                        WOW6432Node by name); when neither exists the header is omitted
+    #                        and the panel derives an id - never a placeholder
     #   X-OS-Version/Build   the PEB's own version fields (10.0.19045 / 19045)
     #   X-Device-Arch        the HOST architecture · X-App-Arch the PROCESS architecture,
     #                        this breed's vocabulary (x86_64 / i386 / aarch64)
@@ -85,11 +86,14 @@
                 $g = Slice $buf ($p + 8) 16
                 $zero = $true; $ff = $true
                 foreach ($b in $g) { if ($b -ne 0) { $zero = $false }; if ($b -ne 255) { $ff = $false } }
-                if ($zero -or $ff) { return $null }
-                # The 16 bytes are the UUID's in-memory (GUID-struct) layout - little-endian
-                # in the first three fields - which is exactly what Guid's byte constructor
-                # reads; ToString prints the RFC form.
-                return ('' + @(CallInst (New-Object 'System.Guid' (,[byte[]]$g)) 'ToString' @('D'))[0])
+                # all-00 ("not present") / all-FF ("not set"): this structure carries no
+                # uuid - keep walking, first valid instance wins
+                if (-not ($zero -or $ff)) {
+                    # The 16 bytes are the UUID's in-memory (GUID-struct) layout - little-endian
+                    # in the first three fields - which is exactly what Guid's byte constructor
+                    # reads; ToString prints the RFC form.
+                    return ('' + @(CallInst (New-Object 'System.Guid' (,[byte[]]$g)) 'ToString' @('D'))[0])
+                }
             }
             $q = $p + $hl
             while ((($q + 1)) -lt $end -and -not ($buf[$q] -eq 0 -and $buf[($q + 1)] -eq 0)) { $q++ }
@@ -189,8 +193,9 @@
         $lines = New-Object 'System.Collections.ArrayList'
         $nl = "`r`n"
         $null = $lines.Add('X-Api-Version: 1' + $nl)
-        $dev = Get-MachineGuid
-        if (-not $dev) { $dev = Get-SmbiosUuid }
+        # The canonical chain every breed shares (docs/11 §4.3): one machine = one agent row.
+        $dev = Get-SmbiosUuid
+        if (-not $dev) { $dev = Get-MachineGuid }
         $script:device = $dev
         if ($dev) { $null = $lines.Add('X-Device-Id: ' + $dev + $nl) }
         $null = $lines.Add('X-Session-Id: ' + $script:sessionKey + $nl)
